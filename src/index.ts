@@ -32,6 +32,7 @@ import {
 	getKiloAccess,
 	loginKilo,
 	refreshKiloToken,
+	revokeAbandonedKiloGrant,
 } from "./auth.ts";
 import { loadKiloPreferences } from "./config.ts";
 import { installCustomFooter } from "./footer.ts";
@@ -110,7 +111,7 @@ export interface UsageCommandContext {
 }
 
 export interface UsageCommandOptions {
-	getAccess(): KiloAccess | undefined;
+	getAccess(): Promise<KiloAccess | undefined>;
 	fetchUsageEntries?(
 		access: KiloAccess,
 		period: "year",
@@ -124,7 +125,7 @@ export function createUsageCommandHandler(options: UsageCommandOptions) {
 			ctx.ui.notify("Usage is available only in the interactive TUI.", "warning");
 			return;
 		}
-		const access = options.getAccess();
+		const access = await options.getAccess();
 		if (!access) {
 			ctx.ui.notify("Sign in to Kilo to view usage.", "warning");
 			return;
@@ -172,7 +173,7 @@ export function createUsageCommandHandler(options: UsageCommandOptions) {
 }
 
 export default async function (pi: KiloExtensionApi) {
-	const startupAccess = getKiloAccess();
+	const startupAccess = await getKiloAccess();
 	let preferences = loadKiloPreferences({ cwd: process.cwd(), projectTrusted: false });
 
 	const themeStatuses = createThemeStatusPublisher();
@@ -181,7 +182,7 @@ export default async function (pi: KiloExtensionApi) {
 		themeStatuses,
 		usageRefresher: createUsageRefresher({ fetchUsageEntries: fetchKiloUsageEntries }),
 		installFooter: (ctx) => installCustomFooter(pi, ctx, preferences.credits.enabled),
-		fetchBalance: (access) => fetchKiloBalance(access.token, access.organizationId),
+		fetchBalance: (access) => fetchKiloBalance(access.apiToken, access.organizationId),
 	});
 
 	// Fetch models at load time so the provider is immediately usable for
@@ -191,7 +192,7 @@ export default async function (pi: KiloExtensionApi) {
 	try {
 		if (startupAccess) {
 			cachedAllModels = await fetchKiloModels({
-				token: startupAccess.token,
+				token: startupAccess.gatewayToken,
 				organizationId: startupAccess.organizationId,
 			});
 			freeModels = cachedAllModels.length > 0 ? cachedAllModels : [];
@@ -251,12 +252,13 @@ export default async function (pi: KiloExtensionApi) {
 	// After session starts, pre-fetch all models if already logged in so
 	// modifyModels has data to work with. Also fetch and display credits.
 	pi.on("session_start", async (_event, ctx) => {
+		void revokeAbandonedKiloGrant();
 		themeStatuses.install(ctx);
 		preferences = loadKiloPreferences({
 			cwd: ctx.cwd ?? process.cwd(),
 			projectTrusted: ctx.isProjectTrusted?.() ?? false,
 		});
-		const access = getKiloAccess();
+		const access = await getKiloAccess();
 		ambientUi.reconcile(ctx, ctx.model?.provider);
 		const sessionStartRevision = ambientUi.currentRevision();
 
@@ -270,7 +272,7 @@ export default async function (pi: KiloExtensionApi) {
 
 		try {
 			cachedAllModels = await fetchKiloModels({
-				token: access.token,
+				token: access.gatewayToken,
 				organizationId: access.organizationId,
 			});
 		} catch (error) {
@@ -297,7 +299,7 @@ export default async function (pi: KiloExtensionApi) {
 	pi.on("model_select", async (event, ctx) => {
 		if (!ambientUi.reconcile(ctx, event.model.provider)) return;
 
-		const access = getKiloAccess();
+		const access = await getKiloAccess();
 		if (access) await ambientUi.refresh(ctx, access);
 	});
 
@@ -305,7 +307,7 @@ export default async function (pi: KiloExtensionApi) {
 	pi.on("turn_end", async (_event, ctx) => {
 		if (!ambientUi.isVisible(ctx.model?.provider)) return;
 
-		const access = getKiloAccess();
+		const access = await getKiloAccess();
 		if (access) await ambientUi.refresh(ctx, access);
 	});
 
@@ -320,7 +322,7 @@ export default async function (pi: KiloExtensionApi) {
 		if (tosShown) return;
 		if (ctx.model?.provider !== "kilo") return;
 
-		if (getKiloAccess()) {
+		if (await getKiloAccess()) {
 			tosShown = true;
 			return;
 		}

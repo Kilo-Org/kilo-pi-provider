@@ -69,14 +69,16 @@ afterEach(() => {
 describe("/kilo-usage command", () => {
 	test("rejects a non-TUI invocation without opening a popup", async () => {
 		const context = createContext("print", true);
-		const handler = createUsageCommandHandler({ getAccess: () => ({ token: "access-token" }) });
+		const handler = createUsageCommandHandler({
+			getAccess: async () => ({ apiToken: "access-token", gatewayToken: "access-token" }),
+		});
 		await handler(context);
 		expect(context.ui.notify).toHaveBeenCalledWith(expect.any(String), "warning");
 	});
 
 	test("rejects unauthenticated TUI invocation with a notification", async () => {
 		const context = createContext("tui", true);
-		const handler = createUsageCommandHandler({ getAccess: () => undefined });
+		const handler = createUsageCommandHandler({ getAccess: async () => undefined });
 		await handler(context);
 		expect(context.ui.notify).toHaveBeenCalledWith(expect.any(String), "warning");
 	});
@@ -90,7 +92,10 @@ describe("/kilo-usage command", () => {
 					resolveFetch = resolve;
 				}),
 		);
-		const handler = createUsageCommandHandler({ getAccess: () => ({ token: "access-token" }), fetchUsageEntries });
+		const handler = createUsageCommandHandler({
+			getAccess: async () => ({ apiToken: "access-token", gatewayToken: "access-token" }),
+			fetchUsageEntries,
+		});
 		let settled = false;
 		const running = handler({ hasUI: true, mode: "tui", ui: harness.ui }).then(() => {
 			settled = true;
@@ -109,7 +114,7 @@ describe("/kilo-usage command", () => {
 		const harness = createCustomUiHarness();
 		let aborted = false;
 		const fetchUsageEntries = vi.fn(
-			(_access: { token: string }, _period: "year", options: { signal: AbortSignal }) =>
+			(_access: { apiToken: string; gatewayToken: string }, _period: "year", options: { signal: AbortSignal }) =>
 				new Promise<never>((_resolve, reject) => {
 					options.signal.addEventListener("abort", () => {
 						aborted = true;
@@ -117,7 +122,10 @@ describe("/kilo-usage command", () => {
 					});
 				}),
 		);
-		const handler = createUsageCommandHandler({ getAccess: () => ({ token: "access-token" }), fetchUsageEntries });
+		const handler = createUsageCommandHandler({
+			getAccess: async () => ({ apiToken: "access-token", gatewayToken: "access-token" }),
+			fetchUsageEntries,
+		});
 		const running = handler({ hasUI: true, mode: "tui", ui: harness.ui });
 		await vi.waitFor(() => expect(harness.mounted()).toBeDefined());
 		harness.mounted()?.handleInput("\x1b");
@@ -130,7 +138,7 @@ describe("/kilo-usage command", () => {
 		let requestSignal: AbortSignal | undefined;
 		const fetchUsageEntries = vi.fn(
 			async (
-				_access: { token: string; organizationId?: string },
+				_access: { apiToken: string; gatewayToken: string; organizationId?: string },
 				_period: "year",
 				options: { groupByModel: boolean; signal: AbortSignal },
 			) => {
@@ -139,7 +147,11 @@ describe("/kilo-usage command", () => {
 			},
 		);
 		const handler = createUsageCommandHandler({
-			getAccess: () => ({ token: "access-token", organizationId: "organization-id" }),
+			getAccess: async () => ({
+				apiToken: "access-token",
+				gatewayToken: "access-token",
+				organizationId: "organization-id",
+			}),
 			fetchUsageEntries,
 		});
 		const context: UsageCommandFixtureContext = { hasUI: true, mode: "tui", ui: harness.ui };
@@ -152,7 +164,7 @@ describe("/kilo-usage command", () => {
 		});
 		expect(fetchUsageEntries).toHaveBeenCalledTimes(1);
 		expect(fetchUsageEntries).toHaveBeenCalledWith(
-			{ token: "access-token", organizationId: "organization-id" },
+			{ apiToken: "access-token", gatewayToken: "access-token", organizationId: "organization-id" },
 			"year",
 			expect.objectContaining({ groupByModel: true, signal: expect.any(AbortSignal) }),
 		);
@@ -164,7 +176,7 @@ describe("/kilo-usage command", () => {
 	test("shows an error when the usage request resolves without entries", async () => {
 		const harness = createCustomUiHarness();
 		const handler = createUsageCommandHandler({
-			getAccess: () => ({ token: "access-token" }),
+			getAccess: async () => ({ apiToken: "access-token", gatewayToken: "access-token" }),
 			fetchUsageEntries: async () => null,
 		});
 		const running = handler({ hasUI: true, mode: "tui", ui: harness.ui });
@@ -177,7 +189,7 @@ describe("/kilo-usage command", () => {
 	test("updates the mounted popup when the usage request fails", async () => {
 		const harness = createCustomUiHarness();
 		const handler = createUsageCommandHandler({
-			getAccess: () => ({ token: "access-token" }),
+			getAccess: async () => ({ apiToken: "access-token", gatewayToken: "access-token" }),
 			fetchUsageEntries: async () => {
 				throw new Error("offline");
 			},

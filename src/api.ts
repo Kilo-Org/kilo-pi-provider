@@ -10,7 +10,10 @@ const MODELS_FETCH_TIMEOUT_MS = 10_000;
 const USAGE_FETCH_TIMEOUT_MS = 10_000;
 
 export interface KiloAccess {
-	token: string;
+	/** Bearer for the Kilo API: profile, usage and balance. */
+	apiToken: string;
+	/** Bearer for the AI gateway: inference and the model catalog. */
+	gatewayToken: string;
 	organizationId?: string;
 }
 
@@ -139,7 +142,7 @@ export async function fetchKiloUsageEntries(
 		const timeout = AbortSignal.timeout(USAGE_FETCH_TIMEOUT_MS);
 		const signal = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
 		const response = await fetch(`${KILO_PROFILE_ENDPOINT}/usage?${query}`, {
-			headers: withOrganizationHeader({ Authorization: `Bearer ${access.token}` }, access.organizationId),
+			headers: withOrganizationHeader({ Authorization: `Bearer ${access.apiToken}` }, access.organizationId),
 			signal,
 		});
 		if (!response.ok) return null;

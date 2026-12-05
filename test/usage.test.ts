@@ -7,7 +7,7 @@ import {
 	sumUsageForDay,
 } from "../src/usage.ts";
 
-const access: KiloAccess = { token: "access-token" };
+const access: KiloAccess = { apiToken: "access-token", gatewayToken: "access-token" };
 const today = new Date("2026-08-22T12:00:00.000Z");
 
 function deferred<T>() {
@@ -125,8 +125,8 @@ describe("createUsageRefresher", () => {
 		const presentation = { setStatus };
 
 		refresher.refresh(access, ["day"], presentation);
-		refresher.refresh({ token: "newest-token" }, ["day"], presentation);
-		refresher.refresh({ token: "newest-token" }, ["day"], presentation);
+		refresher.refresh({ apiToken: "newest-token", gatewayToken: "newest-token" }, ["day"], presentation);
+		refresher.refresh({ apiToken: "newest-token", gatewayToken: "newest-token" }, ["day"], presentation);
 
 		expect(fetchUsageEntries).toHaveBeenCalledTimes(1);
 		first.resolve([{ date: "2026-08-22", totalCostMicrodollars: 1_000_000 }]);
@@ -137,6 +137,9 @@ describe("createUsageRefresher", () => {
 		await vi.waitFor(() => {
 			expect(setStatus).toHaveBeenCalledWith("kilo-usage-day", "💸 $2.00 today");
 		});
-		expect(fetchUsageEntries).toHaveBeenLastCalledWith({ token: "newest-token" }, "week");
+		expect(fetchUsageEntries).toHaveBeenLastCalledWith(
+			{ apiToken: "newest-token", gatewayToken: "newest-token" },
+			"week",
+		);
 	});
 });

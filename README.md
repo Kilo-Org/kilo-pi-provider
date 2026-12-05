@@ -45,7 +45,7 @@ Free models are available immediately. To access all models, sign in with your [
 /login kilo
 ```
 
-This opens your browser for device authorization. When your account belongs to organizations, Pi lets you choose which Kilo account to use.
+This opens your browser for device authorization. Sign-in uses Kilo's UTS OAuth service, which issues short-lived access tokens for the Kilo API and the AI gateway and keeps a revocable refresh grant. A sign-in stored by an earlier version is not reused; run `/login kilo` once after upgrading. When your account belongs to organizations, Pi lets you choose which Kilo account to use.
 
 You can also set `KILO_API_KEY` directly instead of using the login flow. Set `KILO_ORG_ID` or `KILOCODE_ORGANIZATION_ID` to bill and filter models for an organization account.
 

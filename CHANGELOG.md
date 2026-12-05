@@ -6,6 +6,15 @@ Release versions use calendar versioning: `YYYY.MM.PATCH`. `PATCH` starts at `0`
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Sign in again with `/login kilo` after upgrading: a token stored by an earlier version is not reused.
+
+### Changed
+
+- Sign in through Kilo's UTS OAuth service with DPoP-bound refresh grants and ten-minute access tokens minted separately for the Kilo API and the AI gateway, replacing the legacy long-lived-token flow.
+- Revoke the Kilo sign-in grant when the extension replaces it, and after Pi signs out.
+
 ## [2026.09.3] - 2026-09-29
 
 ### Fixed

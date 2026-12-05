@@ -195,7 +195,11 @@ describe("fetchKiloUsageEntries", () => {
 		);
 		vi.stubGlobal("fetch", fetchMock);
 
-		await expect(fetchKiloUsageEntries({ token: "access-token" }, "week", { groupByModel: true })).resolves.toEqual([
+		await expect(
+			fetchKiloUsageEntries({ apiToken: "access-token", gatewayToken: "access-token" }, "week", {
+				groupByModel: true,
+			}),
+		).resolves.toEqual([
 			{
 				date: "2026-08-22",
 				model: "kilo/code",
@@ -218,7 +222,10 @@ describe("fetchKiloUsageEntries", () => {
 			.mockResolvedValue(new Response(JSON.stringify({ usage: [] }), { status: 200 }));
 		vi.stubGlobal("fetch", fetchMock);
 
-		await fetchKiloUsageEntries({ token: "access-token", organizationId: "organization-id" }, "month");
+		await fetchKiloUsageEntries(
+			{ apiToken: "access-token", gatewayToken: "access-token", organizationId: "organization-id" },
+			"month",
+		);
 
 		expect(fetchMock).toHaveBeenCalledWith(
 			`${KILO_API_BASE}/api/profile/usage?period=month&viewType=organization-id`,
@@ -238,7 +245,9 @@ describe("fetchKiloUsageEntries", () => {
 	])("returns null for %s", async (_name, response) => {
 		vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockImplementation(response));
 
-		await expect(fetchKiloUsageEntries({ token: "access-token" }, "week")).resolves.toBeNull();
+		await expect(
+			fetchKiloUsageEntries({ apiToken: "access-token", gatewayToken: "access-token" }, "week"),
+		).resolves.toBeNull();
 	});
 });
 

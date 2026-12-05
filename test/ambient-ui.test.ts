@@ -7,7 +7,11 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
-const access: KiloAccess = { token: "access-token", organizationId: "organization-id" };
+const access: KiloAccess = {
+	apiToken: "access-token",
+	gatewayToken: "access-token",
+	organizationId: "organization-id",
+};
 
 function deferred<T>() {
 	let resolve!: (value: T) => void;
