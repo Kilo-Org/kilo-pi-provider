@@ -10,9 +10,9 @@ import {
 	watch,
 	writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@earendil-works/pi-ai";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import Type from "typebox";
 import Value from "typebox/value";
 import { fetchKiloProfile, type KiloAccess, type KiloProfile } from "./api.ts";
@@ -190,14 +190,6 @@ function errorCode(error: unknown, code: string): boolean {
 
 export function getEnvOrganizationId(): string | undefined {
 	return process.env.KILO_ORG_ID || process.env.KILOCODE_ORGANIZATION_ID;
-}
-
-export function getAgentDir(): string {
-	const configured = process.env.PI_CODING_AGENT_DIR;
-	if (!configured) return join(homedir(), ".pi", "agent");
-	if (configured === "~") return homedir();
-	if (configured.startsWith("~/")) return join(homedir(), configured.slice(2));
-	return configured;
 }
 
 /**

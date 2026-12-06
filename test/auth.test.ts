@@ -11,7 +11,9 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@earendil-works/pi-ai";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, type Mock, test, vi } from "vitest";
 import {
 	fetchKiloBalance,
@@ -24,7 +26,6 @@ import {
 	abortableSleep,
 	createDeviceKey,
 	dpopProof,
-	getAgentDir,
 	getCredentialOrganizationId,
 	getEffectiveOrganizationId,
 	getEnvOrganizationId,
@@ -363,6 +364,23 @@ describe("getAgentDir", () => {
 		vi.stubEnv("PI_CODING_AGENT_DIR", configured);
 
 		expect(getAgentDir()).toBe(expected);
+	});
+
+	test("accepts a file URL like Pi", () => {
+		const directory = mkdtempSync(join(tmpdir(), "kilo-auth-test-"));
+		temporaryDirectories.push(directory);
+		vi.stubEnv("PI_CODING_AGENT_DIR", pathToFileURL(directory).href);
+
+		expect(getAgentDir()).toBe(directory);
+	});
+
+	test("reads auth.json through a file URL override", () => {
+		const directory = mkdtempSync(join(tmpdir(), "kilo-auth-test-"));
+		temporaryDirectories.push(directory);
+		vi.stubEnv("PI_CODING_AGENT_DIR", pathToFileURL(directory).href);
+		writeFileSync(join(directory, "auth.json"), JSON.stringify({ kilo: storedCredential() }));
+
+		expect(readStoredKiloCredentials()?.refresh).toBe(refresh);
 	});
 
 	test("falls back to the homedir agent directory", () => {
