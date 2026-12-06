@@ -7,6 +7,7 @@ import {
 	KILO_API_BASE,
 	KILO_GATEWAY_BASE,
 	KILO_ORG_HEADER,
+	resolveGatewayBase,
 	withOrganizationHeader,
 } from "../src/api.ts";
 
@@ -48,6 +49,25 @@ describe("withOrganizationHeader", () => {
 		withOrganizationHeader(headers, "organization-id");
 
 		expect(headers).toEqual({ Authorization: "Bearer token" });
+	});
+});
+
+describe("resolveGatewayBase", () => {
+	test("prefers an explicit gateway URL", () => {
+		expect(
+			resolveGatewayBase({
+				KILO_GATEWAY_URL: "https://gateway.example/api/v1/",
+				KILO_API_URL: "https://app.example",
+			}),
+		).toBe("https://gateway.example/api/v1");
+	});
+
+	test("derives the web rewrite path from KILO_API_URL", () => {
+		expect(resolveGatewayBase({ KILO_API_URL: "http://localhost:3000/" })).toBe("http://localhost:3000/api/gateway");
+	});
+
+	test("defaults to the production gateway", () => {
+		expect(resolveGatewayBase({})).toBe("https://ai-gateway.kilo.ai/api/v1");
 	});
 });
 
@@ -197,7 +217,7 @@ describe("fetchKiloUsageEntries", () => {
 		vi.stubGlobal("fetch", fetchMock);
 
 		await expect(
-			fetchKiloUsageEntries({ apiToken: "access-token", gatewayToken: "access-token" }, "week", {
+			fetchKiloUsageEntries({ apiToken: "access-token", gatewayToken: "access-token", kind: "uts" }, "week", {
 				groupByModel: true,
 			}),
 		).resolves.toEqual([
@@ -224,7 +244,12 @@ describe("fetchKiloUsageEntries", () => {
 		vi.stubGlobal("fetch", fetchMock);
 
 		await fetchKiloUsageEntries(
-			{ apiToken: "access-token", gatewayToken: "access-token", organizationId: "organization-id" },
+			{
+				apiToken: "access-token",
+				gatewayToken: "access-token",
+				organizationId: "organization-id",
+				kind: "uts",
+			},
 			"month",
 		);
 
@@ -235,6 +260,33 @@ describe("fetchKiloUsageEntries", () => {
 		expect(fetchMock.mock.calls[0]?.[1]?.headers).not.toHaveProperty(KILO_ORG_HEADER);
 	});
 
+	test("keeps the organization view for an API key session", async () => {
+		const fetchMock = vi
+			.fn<typeof fetch>()
+			.mockResolvedValue(new Response(JSON.stringify({ usage: [] }), { status: 200 }));
+		vi.stubGlobal("fetch", fetchMock);
+
+		await fetchKiloUsageEntries(
+			{
+				apiToken: "api-key",
+				gatewayToken: "api-key",
+				organizationId: "organization-id",
+				kind: "api-key",
+			},
+			"month",
+		);
+
+		expect(fetchMock).toHaveBeenCalledWith(
+			`${KILO_API_BASE}/api/profile/usage?period=month&viewType=organization-id`,
+			expect.objectContaining({
+				headers: {
+					Authorization: "Bearer api-key",
+					"X-KiloCode-OrganizationId": "organization-id",
+				},
+			}),
+		);
+	});
+
 	test.each([
 		["a non-OK response", () => Promise.resolve(new Response(null, { status: 503 }))],
 		["a malformed payload", () => Promise.resolve(new Response(JSON.stringify({}), { status: 200 }))],
@@ -243,7 +295,7 @@ describe("fetchKiloUsageEntries", () => {
 		vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockImplementation(response));
 
 		await expect(
-			fetchKiloUsageEntries({ apiToken: "access-token", gatewayToken: "access-token" }, "week"),
+			fetchKiloUsageEntries({ apiToken: "access-token", gatewayToken: "access-token", kind: "uts" }, "week"),
 		).resolves.toBeNull();
 	});
 });
@@ -255,7 +307,7 @@ describe("fetchKiloBalance", () => {
 			.mockResolvedValue(new Response(JSON.stringify({ balance: 12.34 }), { status: 200 }));
 		vi.stubGlobal("fetch", fetchMock);
 
-		await fetchKiloBalance("access-token");
+		await fetchKiloBalance({ apiToken: "access-token", kind: "uts" });
 
 		expect(fetchMock).toHaveBeenCalledWith(`${KILO_API_BASE}/api/profile/balance`, {
 			headers: {
@@ -271,12 +323,33 @@ describe("fetchKiloBalance", () => {
 			.mockResolvedValue(new Response(JSON.stringify({ balance: 12.34 }), { status: 200 }));
 		vi.stubGlobal("fetch", fetchMock);
 
-		await fetchKiloBalance("access-token");
+		await fetchKiloBalance({ apiToken: "access-token", kind: "uts" });
 
 		expect(fetchMock.mock.calls[0]?.[1]).toEqual({
 			headers: {
 				Authorization: "Bearer access-token",
 				"Content-Type": "application/json",
+			},
+		});
+	});
+
+	test("sends the organization header for an API key session", async () => {
+		const fetchMock = vi
+			.fn<typeof fetch>()
+			.mockResolvedValue(new Response(JSON.stringify({ balance: 12.34 }), { status: 200 }));
+		vi.stubGlobal("fetch", fetchMock);
+
+		await fetchKiloBalance({
+			apiToken: "api-key",
+			organizationId: "organization-id",
+			kind: "api-key",
+		});
+
+		expect(fetchMock.mock.calls[0]?.[1]).toEqual({
+			headers: {
+				Authorization: "Bearer api-key",
+				"Content-Type": "application/json",
+				"X-KiloCode-OrganizationId": "organization-id",
 			},
 		});
 	});
@@ -287,7 +360,7 @@ describe("fetchKiloBalance", () => {
 			vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ balance: 0 }), { status: 200 })),
 		);
 
-		await expect(fetchKiloBalance("access-token")).resolves.toBe(0);
+		await expect(fetchKiloBalance({ apiToken: "access-token", kind: "uts" })).resolves.toBe(0);
 	});
 
 	test("returns the balance on success", async () => {
@@ -296,7 +369,7 @@ describe("fetchKiloBalance", () => {
 			vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ balance: 12.34 }), { status: 200 })),
 		);
 
-		await expect(fetchKiloBalance("access-token")).resolves.toBe(12.34);
+		await expect(fetchKiloBalance({ apiToken: "access-token", kind: "uts" })).resolves.toBe(12.34);
 	});
 
 	test("returns null when the successful response has no balance", async () => {
@@ -305,18 +378,18 @@ describe("fetchKiloBalance", () => {
 			vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({}), { status: 200 })),
 		);
 
-		await expect(fetchKiloBalance("access-token")).resolves.toBeNull();
+		await expect(fetchKiloBalance({ apiToken: "access-token", kind: "uts" })).resolves.toBeNull();
 	});
 
 	test("returns null for a non-OK response", async () => {
 		vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 503 })));
 
-		await expect(fetchKiloBalance("access-token")).resolves.toBeNull();
+		await expect(fetchKiloBalance({ apiToken: "access-token", kind: "uts" })).resolves.toBeNull();
 	});
 
 	test("returns null when fetch rejects", async () => {
 		vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockRejectedValue(new Error("network failure")));
 
-		await expect(fetchKiloBalance("access-token")).resolves.toBeNull();
+		await expect(fetchKiloBalance({ apiToken: "access-token", kind: "uts" })).resolves.toBeNull();
 	});
 });

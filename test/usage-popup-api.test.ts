@@ -20,7 +20,7 @@ describe("popup usage API contract", () => {
 			.mockResolvedValue(new Response(JSON.stringify({ usage: [] }), { status: 200 }));
 		vi.stubGlobal("fetch", fetchMock);
 		await fetchKiloUsageEntries(
-			{ apiToken: "access-token", gatewayToken: "access-token", organizationId: "organization-id" },
+			{ apiToken: "access-token", gatewayToken: "access-token", organizationId: "organization-id", kind: "uts" },
 			"year",
 			{
 				groupByModel: true,
@@ -40,7 +40,7 @@ describe("popup usage API contract", () => {
 		);
 		vi.stubGlobal("fetch", fetchMock);
 		await expect(
-			fetchKiloUsageEntries({ apiToken: "access-token", gatewayToken: "access-token" }, "week"),
+			fetchKiloUsageEntries({ apiToken: "access-token", gatewayToken: "access-token", kind: "uts" }, "week"),
 		).resolves.toEqual([{ date: "2026-08-22", totalCostMicrodollars: 1 }]);
 		expect(fetchMock).toHaveBeenCalledWith(
 			`${KILO_API_BASE}/api/profile/usage?period=week&viewType=personal`,
@@ -55,7 +55,7 @@ describe("popup usage API contract", () => {
 			vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ usage: [row] }), { status: 200 })),
 		);
 		await expect(
-			fetchKiloUsageEntries({ apiToken: "access-token", gatewayToken: "access-token" }, "year", {
+			fetchKiloUsageEntries({ apiToken: "access-token", gatewayToken: "access-token", kind: "uts" }, "year", {
 				groupByModel: true,
 			}),
 		).resolves.toEqual([

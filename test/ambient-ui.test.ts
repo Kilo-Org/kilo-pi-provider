@@ -11,6 +11,7 @@ const access: KiloAccess = {
 	apiToken: "access-token",
 	gatewayToken: "access-token",
 	organizationId: "organization-id",
+	kind: "uts",
 };
 
 function deferred<T>() {
@@ -181,7 +182,7 @@ describe("refresh", () => {
 		await fixture.ambientUi.refresh(fixture.ctx, access);
 
 		expect(fixture.fetchBalance).toHaveBeenCalledWith(access);
-		expect(fixture.themeStatuses.set).toHaveBeenCalledWith(fixture.ctx, "kilo-credits", "💰 $12.34");
+		expect(fixture.themeStatuses.set).toHaveBeenCalledWith(fixture.ctx, "kilo-credits", "💰 $12.34 personal");
 	});
 
 	test("skips the balance request when credits are disabled", async () => {
@@ -270,7 +271,7 @@ describe("refreshCredits", () => {
 
 		await fixture.ambientUi.refreshCredits(fixture.ctx, access, fixture.ambientUi.currentRevision());
 
-		expect(fixture.themeStatuses.set).toHaveBeenCalledWith(fixture.ctx, "kilo-credits", "💰 $12.34");
+		expect(fixture.themeStatuses.set).toHaveBeenCalledWith(fixture.ctx, "kilo-credits", "💰 $12.34 personal");
 	});
 });
 

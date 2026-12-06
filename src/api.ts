@@ -4,12 +4,25 @@ import type { OpenRouterModel } from "./models.ts";
 
 /** The Kilo API (web app) origin: profile, usage and balance. */
 export const KILO_API_BASE = process.env.KILO_API_URL || "https://api.kilo.ai";
+
+/** Where a `KILO_API_URL` override sends gateway traffic: the web app rewrites `/api/gateway/*`. */
+export function resolveGatewayBase(env: NodeJS.ProcessEnv = process.env): string {
+	const explicit = env.KILO_GATEWAY_URL?.replace(/\/+$/u, "");
+	if (explicit) return explicit;
+	const api = env.KILO_API_URL?.replace(/\/+$/u, "");
+	if (api) return `${api}/api/gateway`;
+	return "https://ai-gateway.kilo.ai/api/v1";
+}
+
 /** The AI gateway's canonical origin: model catalogs and inference for a `kilo-gateway` token. */
-export const KILO_GATEWAY_BASE = process.env.KILO_GATEWAY_URL || "https://ai-gateway.kilo.ai/api/v1";
+export const KILO_GATEWAY_BASE = resolveGatewayBase();
 const KILO_PROFILE_ENDPOINT = `${KILO_API_BASE}/api/profile`;
 export const KILO_ORG_HEADER = "X-KiloCode-OrganizationId";
 const MODELS_FETCH_TIMEOUT_MS = 10_000;
 const USAGE_FETCH_TIMEOUT_MS = 10_000;
+
+/** Which credential the tokens came from; an API key may read organization-scoped profile data. */
+export type KiloCredentialKind = "uts" | "api-key";
 
 export interface KiloAccess {
 	/** Bearer for the Kilo API: profile, usage and balance. */
@@ -17,6 +30,7 @@ export interface KiloAccess {
 	/** Bearer for the AI gateway: inference and the model catalog. */
 	gatewayToken: string;
 	organizationId?: string;
+	kind: KiloCredentialKind;
 }
 
 export function withOrganizationHeader(
@@ -138,13 +152,16 @@ export async function fetchKiloUsageEntries(
 	options: KiloUsageRequestOptions = {},
 ): Promise<KiloUsageEntry[] | null> {
 	try {
-		// A device-grant credential is personal: an organization view needs an org-bound token.
-		const query = new URLSearchParams({ period, viewType: "personal" });
+		// An API key keeps the organization view it always had. A UTS device-grant credential is
+		// personal (UTS binds an organization only at browser authorization), so its reads stay
+		// personal and the UI says so.
+		const organizationView = access.kind === "api-key" ? access.organizationId : undefined;
+		const query = new URLSearchParams({ period, viewType: organizationView ?? "personal" });
 		if (options.groupByModel) query.set("groupByModel", "true");
 		const timeout = AbortSignal.timeout(USAGE_FETCH_TIMEOUT_MS);
 		const signal = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
 		const response = await fetch(`${KILO_PROFILE_ENDPOINT}/usage?${query}`, {
-			headers: { Authorization: `Bearer ${access.apiToken}` },
+			headers: withOrganizationHeader({ Authorization: `Bearer ${access.apiToken}` }, organizationView),
 			signal,
 		});
 		if (!response.ok) return null;
@@ -179,13 +196,19 @@ export async function fetchKiloUsageEntries(
 	}
 }
 
-export async function fetchKiloBalance(token: string): Promise<number | null> {
+export async function fetchKiloBalance(
+	access: Pick<KiloAccess, "apiToken" | "organizationId" | "kind">,
+): Promise<number | null> {
 	try {
+		const organizationView = access.kind === "api-key" ? access.organizationId : undefined;
 		const response = await fetch(`${KILO_PROFILE_ENDPOINT}/balance`, {
-			headers: {
-				Authorization: `Bearer ${token}`,
-				"Content-Type": "application/json",
-			},
+			headers: withOrganizationHeader(
+				{
+					Authorization: `Bearer ${access.apiToken}`,
+					"Content-Type": "application/json",
+				},
+				organizationView,
+			),
 		});
 
 		if (!response.ok) {

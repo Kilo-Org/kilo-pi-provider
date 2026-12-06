@@ -194,6 +194,30 @@ test("exposes Kilo credits when the custom footer is disabled", async () => {
 	});
 });
 
+test("labels UTS organization credits as personal and omits the organization header", async () => {
+	setAuth(storedKiloAuth({ accountId: "organization-id" }));
+	const fetchMock = vi
+		.fn<typeof fetch>()
+		.mockResolvedValueOnce(catalogResponse())
+		.mockResolvedValueOnce(catalogResponse())
+		.mockResolvedValueOnce(new Response(JSON.stringify({ balance: 12.34 }), { status: 200 }));
+	vi.stubGlobal("fetch", fetchMock);
+	const on = vi.fn();
+	const setStatus = vi.fn();
+	await kiloExtension(extensionApi(vi.fn(), on));
+	const context = {
+		model: { provider: "kilo" },
+		hasUI: true,
+		ui: { setFooter: vi.fn(), setStatus, theme: { fg: vi.fn((_tone, text) => text) } },
+		modelRegistry: { registerProvider: vi.fn() },
+	};
+	await Promise.all(handlers(on, "session_start").map((run) => run({}, context)));
+
+	expect(setStatus).toHaveBeenCalledWith("kilo-credits", "💰 $12.34 personal");
+	const balanceCall = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/balance"));
+	expect(balanceCall?.[1]?.headers).not.toHaveProperty("X-KiloCode-OrganizationId");
+});
+
 test("does not fetch or display credits when KILO_PI_SHOW_CREDITS is disabled", async () => {
 	const runtime = createRuntime({ apiKey: "api-key" });
 	const configDirectory = join(agentDirectory, "extensions", "kilo-pi-provider");
@@ -467,6 +491,7 @@ test("session_start refreshes the API-key catalog and credits", async () => {
 				headers: {
 					Authorization: "Bearer api-key",
 					"Content-Type": "application/json",
+					"X-KiloCode-OrganizationId": "org-id",
 				},
 			}),
 		],
@@ -489,6 +514,7 @@ test.each([
 			headers: {
 				Authorization: "Bearer api-key",
 				"Content-Type": "application/json",
+				"X-KiloCode-OrganizationId": "org-id",
 			},
 		}),
 	]);

@@ -80,7 +80,9 @@ export function createAmbientKiloUi<Context extends AmbientKiloUiContext>(option
 		try {
 			const balance = await options.fetchBalance(access);
 			if (balance === null || !isCurrent(ctx, since)) return;
-			options.themeStatuses.set(ctx, "kilo-credits", `💰 ${formatCredits(balance)}`);
+			// A UTS credential cannot read organization credits, so say the number is personal.
+			const personal = access.kind === "uts" && Boolean(access.organizationId);
+			options.themeStatuses.set(ctx, "kilo-credits", `💰 ${formatCredits(balance)}${personal ? " personal" : ""}`);
 		} catch (error) {
 			// Credits are a background status; never let them reject a Pi lifecycle handler.
 			console.warn("[kilo] Failed to fetch balance:", error instanceof Error ? error.message : error);

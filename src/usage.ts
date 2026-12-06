@@ -125,8 +125,11 @@ export function createUsageRefresher(options: UsageRefresherOptions) {
 export interface UsagePopupOptions {
 	theme: { fg(tone: string, text: string): string };
 	onClose(): void;
+	onRetry?(): void;
 	entries: KiloUsageEntry[] | null;
 	error?: string;
+	/** A personal label when the tokens cannot name an organization. */
+	scope?: string;
 	now?(): Date;
 }
 
@@ -333,6 +336,8 @@ export function createUsagePopup(options: UsagePopupOptions) {
 	let models = false;
 	let entries = options.entries;
 	let error = options.error;
+	let retryable = false;
+	let scope = options.scope;
 	const now = options.now ?? (() => new Date());
 	const line = (text: string, width: number): string => truncateToWidth(text, width);
 	const contentWidth = (width: number): number => (width < 5 ? width : width >= 56 ? width - 4 : width - 2);
@@ -359,14 +364,14 @@ export function createUsagePopup(options: UsagePopupOptions) {
 		const tabs = models
 			? `${options.theme.fg("muted", "Usage")}  ${options.theme.fg("accent", "[Models]")}`
 			: `${options.theme.fg("accent", "[Usage]")}  ${options.theme.fg("muted", "Models")}`;
+		const scopeLine = scope === undefined ? [] : [options.theme.fg("muted", scope), ""];
 		const prefix = models
-			? [tabs, "", options.theme.fg("muted", `Current year · ${yearStart.slice(0, 4)}`), ""]
-			: [tabs, ""];
-		if (error)
-			return frame(
-				[...prefix, options.theme.fg("error", error), "", options.theme.fg("muted", "Tab/←/→ switch • Esc close")],
-				width,
-			);
+			? [tabs, "", ...scopeLine, options.theme.fg("muted", `Current year · ${yearStart.slice(0, 4)}`), ""]
+			: [tabs, "", ...scopeLine];
+		if (error) {
+			const footer = retryable ? "R retry • Esc close" : "Tab/←/→ switch • Esc close";
+			return frame([...prefix, options.theme.fg("error", error), "", options.theme.fg("muted", footer)], width);
+		}
 		if (entries === null)
 			return frame(
 				[
@@ -442,12 +447,23 @@ export function createUsagePopup(options: UsagePopupOptions) {
 	return {
 		render,
 		invalidate(): void {},
-		setState(nextEntries: KiloUsageEntry[] | null, nextError?: string): void {
+		setState(nextEntries: KiloUsageEntry[] | null, nextError?: string, nextRetryable = false): void {
 			entries = nextEntries;
 			error = nextError;
+			retryable = nextError !== undefined && nextRetryable;
+		},
+		setScope(nextScope: string | undefined): void {
+			scope = nextScope;
 		},
 		handleInput(data: string): void {
 			if (matchesKey(data, Key.escape) || matchesKey(data, Key.ctrl("c"))) options.onClose();
+			if (retryable && options.onRetry && (data === "r" || data === "R")) {
+				entries = null;
+				error = undefined;
+				retryable = false;
+				options.onRetry();
+				return;
+			}
 			if (
 				matchesKey(data, Key.tab) ||
 				matchesKey(data, Key.shift("tab")) ||
