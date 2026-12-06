@@ -726,6 +726,24 @@ describe("loginKilo", () => {
 		expect(state.active).toBeUndefined();
 	});
 
+	test("arms the grace timer as soon as a grant is recorded", async () => {
+		vi.useFakeTimers();
+		const directory = withAuthFile(JSON.stringify({}));
+		fetchSequence([deviceResponse(), mintResponse(), profileResponse()]);
+		const promise = loginKilo(loginCallbacks());
+		await vi.advanceTimersByTimeAsync(5000);
+		await promise;
+		expect(readState(directory).pending).toHaveLength(1);
+		expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+		const revokeFetch = fetchSequence([new Response(null, { status: 200 })]);
+		await vi.advanceTimersByTimeAsync(60_001);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(revokeFetch).toHaveBeenCalledOnce();
+		expect(readState(directory).pending).toEqual([]);
+	});
+
 	test("keeps polling at the interval while authorization is pending", async () => {
 		vi.useFakeTimers();
 		withAuthFile(JSON.stringify({}));
@@ -1379,6 +1397,55 @@ describe("reconcileKiloGrants", () => {
 			await vi.advanceTimersByTimeAsync(0);
 		} finally {
 			chmodSync(grants, 0o700);
+		}
+	});
+
+	test("backs off when auth.json is unreadable", async () => {
+		vi.useFakeTimers();
+		const directory = withAuthFile("{");
+		writeState(directory, {
+			version: 1,
+			pending: [{ ...replacement, since: Date.now() - 16 * 60_000 }],
+		});
+		vi.spyOn(console, "warn").mockImplementation(() => undefined);
+		const fetchMock = fetchSequence([new Response(null, { status: 200 })]);
+		await reconcileKiloGrants({ force: true });
+
+		// The pass proves nothing while auth.json is unreadable; it must not re-run at 0 ms.
+		writeFileSync(join(directory, "auth.json"), "{}");
+		await vi.advanceTimersByTimeAsync(1);
+		expect(fetchMock).not.toHaveBeenCalled();
+
+		await vi.advanceTimersByTimeAsync(30_000);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(fetchMock).toHaveBeenCalledOnce();
+		expect(readState(directory).pending).toEqual([]);
+	});
+
+	test("retries when a grant file cannot be read", async () => {
+		vi.useFakeTimers();
+		const directory = withAuthFile(JSON.stringify({}));
+		writeState(directory, { version: 1, pending: [], revoke: [primary] });
+		const blocked = join(directory, GRANT_DIRECTORY, "blocked.json");
+		writeFileSync(blocked, "{}");
+		chmodSync(blocked, 0o000);
+		vi.spyOn(console, "warn").mockImplementation(() => undefined);
+		const fetchMock = fetchSequence([new Response(null, { status: 200 })]);
+		try {
+			const failed = reconcileKiloGrants({ force: true });
+			await vi.advanceTimersByTimeAsync(0);
+			await failed;
+
+			expect(fetchMock).not.toHaveBeenCalled();
+			expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+			chmodSync(blocked, 0o600);
+			await vi.advanceTimersByTimeAsync(30_000);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(fetchMock).toHaveBeenCalledOnce();
+			expect(readState(directory).revoke).toEqual([]);
+		} finally {
+			chmodSync(blocked, 0o600);
 		}
 	});
 
