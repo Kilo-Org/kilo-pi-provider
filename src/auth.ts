@@ -303,7 +303,12 @@ function grantFilesDir(): string {
 	return join(getAgentDir(), GRANT_DIRECTORY);
 }
 
+function isSafeGrantId(grantId: string): boolean {
+	return grantId.length > 0 && !grantId.includes("/") && !grantId.includes("\\") && !grantId.includes("\0");
+}
+
 function grantFilePath(grantId: string): string {
+	if (!isSafeGrantId(grantId)) throw new Error("Invalid Kilo grant id.");
 	return join(grantFilesDir(), `${grantId}.json`);
 }
 
@@ -313,15 +318,20 @@ function readGrantFiles(): GrantFile[] {
 		names = readdirSync(grantFilesDir());
 	} catch (error) {
 		if (errorCode(error, "ENOENT")) return [];
-		console.warn("[kilo] Failed to read Kilo grant files:", error instanceof Error ? error.message : error);
-		return [];
+		// A temporary I/O failure must reach the caller so it arms a retry, not look empty.
+		throw error;
 	}
 	const grants: GrantFile[] = [];
 	for (const name of names) {
 		if (!name.endsWith(".json")) continue;
 		try {
 			const parsed: unknown = JSON.parse(readFileSync(join(grantFilesDir(), name), "utf8"));
-			grants.push(Value.Decode(GrantFile, parsed));
+			const grant = Value.Decode(GrantFile, parsed);
+			if (name !== `${grant.grantId}.json` || refreshGrantId(grant.refresh) !== grant.grantId) {
+				console.warn("[kilo] Ignoring a Kilo grant file whose id does not match its token:", name);
+				continue;
+			}
+			grants.push(grant);
 		} catch {
 			console.warn("[kilo] Ignoring an unreadable Kilo grant file:", name);
 		}
@@ -331,6 +341,7 @@ function readGrantFiles(): GrantFile[] {
 
 /** Writes one grant through a same-directory temp file and an atomic rename. */
 function writeGrantFile(grant: GrantFile): void {
+	if (refreshGrantId(grant.refresh) !== grant.grantId) throw new Error("Invalid Kilo grant file.");
 	mkdirSync(grantFilesDir(), { recursive: true, mode: 0o700 });
 	const path = grantFilePath(grant.grantId);
 	const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
@@ -640,6 +651,7 @@ async function discardGrant(refresh: string): Promise<void> {
 let reconcileAt = 0;
 let reconcileFlight: Promise<void> | undefined;
 let revokeRetryTimer: ReturnType<typeof setTimeout> | undefined;
+let revokeRetryAt = 0;
 let revokeRetryDelay = REVOKE_RETRY_BASE_MS;
 
 /** Revocations that may run now: every queued grant except the one Pi stores right now. */
@@ -649,20 +661,49 @@ function pendingRevocations(): number {
 	return readGrantFiles().filter((grant) => grant.state === "revoke" && grant.grantId !== storedGrantId).length;
 }
 
+/** How long until the earliest uncommitted pending grant reaches its abandonment grace. */
+function nextPendingExpiryMs(): number | undefined {
+	const stored = readStoredKiloCredentials();
+	const storedGrantId = stored ? refreshGrantId(stored.refresh) : undefined;
+	const now = Date.now();
+	let earliest: number | undefined;
+	for (const grant of readGrantFiles()) {
+		if (grant.state !== "pending" || grant.grantId === storedGrantId) continue;
+		const grace = locallyIssuedGrantIds.has(grant.grantId) ? LOCAL_PENDING_GRACE_MS : GRANT_PENDING_GRACE_MS;
+		// +1 keeps the strict "past the grace" check true when the timer fires.
+		const delay = Math.max(0, (grant.since ?? 0) + grace + 1 - now);
+		earliest = earliest === undefined ? delay : Math.min(earliest, delay);
+	}
+	return earliest;
+}
+
 function clearRevokeRetry(): void {
 	if (revokeRetryTimer === undefined) return;
 	clearTimeout(revokeRetryTimer);
 	revokeRetryTimer = undefined;
+	revokeRetryAt = 0;
+}
+
+/** Runs a full pass after `delayMs`, keeping an already earlier scheduled pass. */
+function scheduleReconcilePass(delayMs: number): void {
+	const at = Date.now() + Math.max(0, delayMs);
+	if (revokeRetryTimer !== undefined && revokeRetryAt <= at) return;
+	clearRevokeRetry();
+	revokeRetryAt = at;
+	revokeRetryTimer = setTimeout(
+		() => {
+			revokeRetryTimer = undefined;
+			revokeRetryAt = 0;
+			void reconcileKiloGrants({ force: true });
+		},
+		Math.max(0, delayMs),
+	);
+	revokeRetryTimer.unref?.();
 }
 
 /** A queued revocation the issuer could not take yet is retried while Pi idles, with backoff. */
 function scheduleRevokeRetry(): void {
-	if (revokeRetryTimer !== undefined) return;
-	revokeRetryTimer = setTimeout(() => {
-		revokeRetryTimer = undefined;
-		void reconcileKiloGrants({ force: true });
-	}, revokeRetryDelay);
-	revokeRetryTimer.unref?.();
+	scheduleReconcilePass(revokeRetryDelay);
 	revokeRetryDelay = Math.min(revokeRetryDelay * 2, REVOKE_RETRY_MAX_MS);
 }
 
@@ -688,10 +729,12 @@ export function reconcileKiloGrants(options: { force?: boolean; local?: boolean 
 		.then(() => {
 			if (pendingRevocations() > 0) {
 				scheduleRevokeRetry();
-			} else {
-				revokeRetryDelay = REVOKE_RETRY_BASE_MS;
-				clearRevokeRetry();
+				return;
 			}
+			revokeRetryDelay = REVOKE_RETRY_BASE_MS;
+			const pendingExpiry = nextPendingExpiryMs();
+			if (pendingExpiry === undefined) clearRevokeRetry();
+			else scheduleReconcilePass(pendingExpiry);
 		})
 		.catch((error: unknown) => {
 			console.warn("[kilo] Failed to reconcile Kilo sign-ins:", error instanceof Error ? error.message : error);
@@ -737,7 +780,13 @@ async function reconcileOnce(options: { local?: boolean }): Promise<void> {
 		writeGrantFile({ version: 1, grantId: storedGrantId, refresh: stored.refresh, state: "active" });
 	}
 	for (const grant of readGrantFiles()) {
-		if (grant.state !== "revoke" || grant.grantId === storedGrantId) continue;
+		if (grant.state !== "revoke") continue;
+		// Never revoke on the pass's opening snapshot: a concurrent login may have just stored it.
+		const current = readStoredKiloState();
+		if (current.status === "unreadable") continue;
+		if (current.status === "present" && current.credential) {
+			if (refreshGrantId(current.credential.refresh) === grant.grantId) continue;
+		}
 		try {
 			await revokeGrant(grant.refresh);
 		} catch (error) {

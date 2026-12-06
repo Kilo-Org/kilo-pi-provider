@@ -1,5 +1,14 @@
 import { createPublicKey, verify } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@earendil-works/pi-ai";
@@ -1347,6 +1356,77 @@ describe("reconcileKiloGrants", () => {
 		}
 	});
 
+	test("retries when the grant directory cannot be read", async () => {
+		vi.useFakeTimers();
+		const directory = withAuthFile(JSON.stringify({}));
+		const grants = join(directory, GRANT_DIRECTORY);
+		mkdirSync(grants, { recursive: true });
+		chmodSync(grants, 0o000);
+		vi.spyOn(console, "warn").mockImplementation(() => undefined);
+		const quiet = vi.fn<typeof fetch>();
+		vi.stubGlobal("fetch", quiet);
+		try {
+			const failed = reconcileKiloGrants({ force: true });
+			await vi.advanceTimersByTimeAsync(0);
+			await failed;
+
+			expect(quiet).not.toHaveBeenCalled();
+			// An unreadable directory is not an empty one: the pass must schedule a retry.
+			expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+			chmodSync(grants, 0o700);
+			await vi.advanceTimersByTimeAsync(30_000);
+			await vi.advanceTimersByTimeAsync(0);
+		} finally {
+			chmodSync(grants, 0o700);
+		}
+	});
+
+	test("re-reads auth.json before revoking each queued grant", async () => {
+		const directory = withAuthFile(JSON.stringify({}));
+		writeState(directory, { version: 1, pending: [], revoke: [primary, replacement] });
+		const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (_input, init) => {
+			const token = formBody(init).get("token");
+			const stored = token === primary.refresh ? replacement : primary;
+			writeFileSync(
+				join(directory, "auth.json"),
+				JSON.stringify({ kilo: storedCredential({ refresh: stored.refresh }) }),
+			);
+			return new Response(null, { status: 200 });
+		});
+		vi.stubGlobal("fetch", fetchMock);
+
+		await reconcileKiloGrants({ force: true });
+
+		expect(fetchMock).toHaveBeenCalledOnce();
+		expect(readState(directory).revoke).toHaveLength(1);
+	});
+
+	test("wakes when a locally issued pending grant outlives its grace", async () => {
+		vi.useFakeTimers();
+		const directory = withAuthFile(JSON.stringify({}));
+		fetchSequence([deviceResponse(), mintResponse(), profileResponse()]);
+		const promise = loginKilo(loginCallbacks());
+		await vi.advanceTimersByTimeAsync(5000);
+		await promise;
+		expect(readState(directory).pending).toHaveLength(1);
+
+		const quiet = vi.fn<typeof fetch>();
+		vi.stubGlobal("fetch", quiet);
+		await reconcileKiloGrants({ force: true });
+		expect(quiet).not.toHaveBeenCalled();
+		expect(readState(directory).pending).toHaveLength(1);
+		expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+		const revokeFetch = fetchSequence([new Response(null, { status: 200 })]);
+		await vi.advanceTimersByTimeAsync(60_001);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(revokeFetch).toHaveBeenCalledOnce();
+		expect(readState(directory).pending).toEqual([]);
+		expect(readState(directory).revoke).toEqual([]);
+	});
+
 	test("never revokes when auth.json is truncated", async () => {
 		const directory = withAuthFile("{");
 		writeState(directory, { version: 1, pending: [], active: primary, revoke: [] });
@@ -1404,6 +1484,21 @@ describe("reconcileKiloGrants", () => {
 });
 
 describe("per-grant files", () => {
+	test("ignores a grant file whose name and token disagree", async () => {
+		const directory = withStoredCredential();
+		const grants = join(directory, GRANT_DIRECTORY);
+		mkdirSync(grants, { recursive: true });
+		writeFileSync(join(grants, "copied.json"), JSON.stringify({ version: 1, ...replacement, state: "revoke" }));
+		vi.spyOn(console, "warn").mockImplementation(() => undefined);
+		const fetchMock = vi.fn<typeof fetch>();
+		vi.stubGlobal("fetch", fetchMock);
+
+		await reconcileKiloGrants({ force: true });
+
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(existsSync(join(grants, "copied.json"))).toBe(true);
+	});
+
 	test("queues the displaced active grant when a pending grant commits", async () => {
 		const directory = withAuthFile(JSON.stringify({ kilo: storedCredential({ refresh: replacement.refresh }) }));
 		writeState(directory, {
