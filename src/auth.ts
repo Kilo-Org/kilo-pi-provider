@@ -2,19 +2,16 @@ import { createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sig
 import {
 	chmodSync,
 	existsSync,
-	linkSync,
 	mkdirSync,
+	readdirSync,
 	readFileSync,
 	renameSync,
 	rmSync,
-	statSync,
-	unlinkSync,
-	utimesSync,
 	watch,
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@earendil-works/pi-ai";
 import Type from "typebox";
 import Value from "typebox/value";
@@ -44,12 +41,8 @@ const DEVICE_KEY_PATTERN = "^[A-Za-z0-9_-]+$";
 const GRANT_PENDING_GRACE_MS = 15 * 60_000;
 /** A grant this process issued is abandoned sooner: Pi commits right after login returns. */
 const LOCAL_PENDING_GRACE_MS = 60_000;
-const GRANT_STATE_FILE = "kilo-uts-grants.json";
+const GRANT_DIRECTORY = "kilo-grants";
 const GRANT_RECONCILE_INTERVAL_MS = 5000;
-const GRANT_LOCK_RETRY_MS = 50;
-const GRANT_LOCK_TIMEOUT_MS = 2000;
-const GRANT_LOCK_STALE_MS = 30_000;
-const GRANT_LOCK_HEARTBEAT_MS = 5_000;
 const REVOKE_RETRY_BASE_MS = 30_000;
 const REVOKE_RETRY_MAX_MS = 15 * 60_000;
 
@@ -78,28 +71,17 @@ const AuthFile = Type.Object(
 	{ additionalProperties: true },
 );
 
-const GrantRecord = Type.Object(
-	{ grantId: Type.String({ minLength: 1 }), refresh: RefreshToken },
-	{ additionalProperties: true },
-);
-type GrantRecord = Type.Static<typeof GrantRecord>;
-
-const PendingGrant = Type.Object(
-	{ grantId: Type.String({ minLength: 1 }), refresh: RefreshToken, since: Type.Number() },
-	{ additionalProperties: true },
-);
-type PendingGrant = Type.Static<typeof PendingGrant>;
-
-const GrantState = Type.Object(
+const GrantFile = Type.Object(
 	{
 		version: Type.Literal(1),
-		pending: Type.Array(PendingGrant),
-		active: Type.Optional(GrantRecord),
-		revoke: Type.Array(GrantRecord),
+		grantId: Type.String({ minLength: 1 }),
+		refresh: RefreshToken,
+		state: Type.Union([Type.Literal("pending"), Type.Literal("active"), Type.Literal("revoke")]),
+		since: Type.Optional(Type.Number()),
 	},
 	{ additionalProperties: true },
 );
-type GrantState = Type.Static<typeof GrantState>;
+type GrantFile = Type.Static<typeof GrantFile>;
 
 const DeviceAuthorization = Type.Object(
 	{
@@ -316,34 +298,44 @@ export function getEffectiveOrganizationId(credentials?: OrganizationCredential)
 	return getCredentialOrganizationId(credentials) ?? getEnvOrganizationId();
 }
 
-function grantStatePath(): string {
-	return join(getAgentDir(), GRANT_STATE_FILE);
+/** Each grant lives in its own immutable file: no shared journal, no read-modify-write lock. */
+function grantFilesDir(): string {
+	return join(getAgentDir(), GRANT_DIRECTORY);
 }
 
-function emptyGrantState(): GrantState {
-	return { version: 1, pending: [], revoke: [] };
+function grantFilePath(grantId: string): string {
+	return join(grantFilesDir(), `${grantId}.json`);
 }
 
-/** The journal, or undefined when it exists but cannot be read: never overwrite that case. */
-function readGrantState(): GrantState | undefined {
+function readGrantFiles(): GrantFile[] {
+	let names: string[];
 	try {
-		const path = grantStatePath();
-		if (!existsSync(path)) return emptyGrantState();
-		return Value.Decode(GrantState, JSON.parse(readFileSync(path, "utf8")));
+		names = readdirSync(grantFilesDir());
 	} catch (error) {
-		if (errorCode(error, "ENOENT")) return emptyGrantState();
-		console.warn("[kilo] Failed to read the Kilo sign-in state:", error instanceof Error ? error.message : error);
-		return undefined;
+		if (errorCode(error, "ENOENT")) return [];
+		console.warn("[kilo] Failed to read Kilo grant files:", error instanceof Error ? error.message : error);
+		return [];
 	}
+	const grants: GrantFile[] = [];
+	for (const name of names) {
+		if (!name.endsWith(".json")) continue;
+		try {
+			const parsed: unknown = JSON.parse(readFileSync(join(grantFilesDir(), name), "utf8"));
+			grants.push(Value.Decode(GrantFile, parsed));
+		} catch {
+			console.warn("[kilo] Ignoring an unreadable Kilo grant file:", name);
+		}
+	}
+	return grants;
 }
 
-/** Writes the state through a same-directory temp file: a reader sees the old or the new file. */
-function writeGrantState(state: GrantState): void {
-	const path = grantStatePath();
-	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+/** Writes one grant through a same-directory temp file and an atomic rename. */
+function writeGrantFile(grant: GrantFile): void {
+	mkdirSync(grantFilesDir(), { recursive: true, mode: 0o700 });
+	const path = grantFilePath(grant.grantId);
 	const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
 	try {
-		writeFileSync(temporary, JSON.stringify(state), { mode: 0o600 });
+		writeFileSync(temporary, JSON.stringify(grant), { mode: 0o600 });
 		chmodSync(temporary, 0o600);
 		renameSync(temporary, path);
 		chmodSync(path, 0o600);
@@ -352,145 +344,8 @@ function writeGrantState(state: GrantState): void {
 	}
 }
 
-interface GrantLockOwner {
-	pid: number;
-	token: string;
-}
-
-function readLockOwner(path: string): GrantLockOwner | undefined {
-	try {
-		const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-		if (typeof parsed !== "object" || parsed === null) return undefined;
-		if (!("pid" in parsed) || !("token" in parsed)) return undefined;
-		const { pid, token } = parsed;
-		return typeof pid === "number" && typeof token === "string" ? { pid, token } : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-/** EPERM means the process exists but belongs to another user; only ESRCH proves it is gone. */
-function processAlive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		return !errorCode(error, "ESRCH");
-	}
-}
-
-interface HeldGrantLock {
-	path: string;
-	/** The unique hard link kept as ownership proof; the lock is another link to this inode. */
-	ownerPath: string;
-	token: string;
-	ino: number;
-	dev: number;
-}
-
-function releaseGrantLock(lock: HeldGrantLock): void {
-	try {
-		const current = statSync(lock.path);
-		if (current.ino !== lock.ino || current.dev !== lock.dev) return;
-		if (readLockOwner(lock.path)?.token !== lock.token) return;
-		unlinkSync(lock.path);
-	} catch {
-		// A reclaimer proved this lock stale and removed it; the path may now be another's.
-	} finally {
-		rmSync(lock.ownerPath, { force: true });
-	}
-}
-
-function reclaimStaleGrantLock(path: string): void {
-	let mtime: number;
-	try {
-		mtime = statSync(path).mtimeMs;
-	} catch {
-		return;
-	}
-	if (Date.now() - mtime <= GRANT_LOCK_STALE_MS) return;
-	const owner = readLockOwner(path);
-	// A live owner is never reclaimed, even when it is slow; only a dead pid or an unreadable
-	// owner (a process that died between creating the inode and writing it) is reclaimable.
-	if (owner !== undefined && processAlive(owner.pid)) return;
-	try {
-		const before = statSync(path);
-		if (owner !== undefined && readLockOwner(path)?.token !== owner.token) return;
-		const current = statSync(path);
-		if (current.ino !== before.ino || current.dev !== before.dev) return;
-		unlinkSync(path);
-	} catch {
-		// Another reclaimer won, or a new owner linked its own inode; leave that lock alone.
-	}
-}
-
-async function acquireGrantLock(): Promise<() => void> {
-	const path = `${grantStatePath()}.lock`;
-	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-	const deadline = Date.now() + GRANT_LOCK_TIMEOUT_MS;
-	for (;;) {
-		const token = randomUUID();
-		const ownerPath = `${path}.owner.${process.pid}.${token}`;
-		writeFileSync(ownerPath, JSON.stringify({ pid: process.pid, token } satisfies GrantLockOwner), {
-			mode: 0o600,
-		});
-		try {
-			// link(2) is atomic and fails with EEXIST instead of overwriting another writer's lock.
-			linkSync(ownerPath, path);
-		} catch (error) {
-			rmSync(ownerPath, { force: true });
-			if (!errorCode(error, "EEXIST")) throw error;
-			reclaimStaleGrantLock(path);
-			if (Date.now() >= deadline) throw new KiloAuthError("Kilo sign-in is busy. Please try again.");
-			await abortableSleep(GRANT_LOCK_RETRY_MS);
-			continue;
-		}
-		const info = statSync(ownerPath);
-		const heartbeat = setInterval(() => {
-			try {
-				const now = new Date();
-				utimesSync(ownerPath, now, now);
-			} catch {
-				// The lock was reclaimed; the next release finds another inode and does nothing.
-			}
-		}, GRANT_LOCK_HEARTBEAT_MS);
-		heartbeat.unref?.();
-		const lock: HeldGrantLock = { path, ownerPath, token, ino: info.ino, dev: info.dev };
-		return () => {
-			clearInterval(heartbeat);
-			releaseGrantLock(lock);
-		};
-	}
-}
-
-type StateChange = { next: GrantState; changed: boolean };
-
-async function updateGrantState(change: (state: GrantState) => StateChange): Promise<void> {
-	const release = await acquireGrantLock();
-	try {
-		const current = readGrantState();
-		if (current === undefined) {
-			throw new KiloAuthError("Kilo sign-in state is unavailable. Please try again.");
-		}
-		const { next, changed } = change(current);
-		if (changed) writeGrantState(next);
-	} finally {
-		release();
-	}
-}
-
-function mergeGrants(...groups: readonly (readonly GrantRecord[])[]): GrantRecord[] {
-	const seen = new Set<string>();
-	const merged: GrantRecord[] = [];
-	for (const group of groups) {
-		for (const grant of group) {
-			const key = `${grant.grantId}|${grant.refresh}`;
-			if (seen.has(key)) continue;
-			seen.add(key);
-			merged.push({ grantId: grant.grantId, refresh: grant.refresh });
-		}
-	}
-	return merged;
+function removeGrantFile(grantId: string): void {
+	rmSync(grantFilePath(grantId), { force: true });
 }
 
 function base64urlJson(value: unknown): string {
@@ -735,13 +590,6 @@ async function revokeGrant(refresh: string, signal?: AbortSignal): Promise<void>
 	}, signal);
 }
 
-async function removeRevoke(grantId: string, refresh: string): Promise<void> {
-	await updateGrantState((state) => {
-		const revoke = state.revoke.filter((entry) => entry.grantId !== grantId || entry.refresh !== refresh);
-		return { next: { ...state, revoke }, changed: revoke.length !== state.revoke.length };
-	});
-}
-
 /** Grants this process issued; a shutdown may treat one as abandoned without the long grace. */
 const locallyIssuedGrantIds = new Set<string>();
 
@@ -751,26 +599,12 @@ async function recordNewGrant(refresh: string): Promise<void> {
 	if (grantId === undefined) throw invalidResponse();
 	locallyIssuedGrantIds.add(grantId);
 	try {
-		await updateGrantState((state) => {
-			// Under the lock, so the queued predecessor is the credential Pi holds right now.
-			const previous = readStoredKiloCredentials();
-			const previousGrantId = previous ? refreshGrantId(previous.refresh) : undefined;
-			const pending = state.pending.filter((entry) => entry.grantId !== grantId);
-			pending.push({ grantId, refresh, since: Date.now() });
-			const revoke = [...state.revoke];
-			if (previous && previousGrantId && previousGrantId !== grantId) {
-				revoke.push({ grantId: previousGrantId, refresh: previous.refresh });
-			}
-			return {
-				next: {
-					version: 1,
-					pending,
-					...(state.active ? { active: state.active } : {}),
-					revoke: mergeGrants(revoke),
-				},
-				changed: true,
-			};
-		});
+		const previous = readStoredKiloCredentials();
+		const previousGrantId = previous ? refreshGrantId(previous.refresh) : undefined;
+		if (previous && previousGrantId && previousGrantId !== grantId) {
+			writeGrantFile({ version: 1, grantId: previousGrantId, refresh: previous.refresh, state: "revoke" });
+		}
+		writeGrantFile({ version: 1, grantId, refresh, state: "pending", since: Date.now() });
 	} catch (error) {
 		console.warn("[kilo] Failed to record the Kilo sign-in grant:", error instanceof Error ? error.message : error);
 		throw new KiloAuthError("Kilo sign-in could not be recorded. Please try again.");
@@ -783,15 +617,7 @@ async function discardGrant(refresh: string): Promise<void> {
 	if (grantId === undefined) return;
 	locallyIssuedGrantIds.delete(grantId);
 	try {
-		await updateGrantState((state) => ({
-			next: {
-				version: 1,
-				pending: state.pending.filter((entry) => entry.grantId !== grantId),
-				...(state.active ? { active: state.active } : {}),
-				revoke: mergeGrants([...state.revoke, { grantId, refresh }]),
-			},
-			changed: true,
-		}));
+		writeGrantFile({ version: 1, grantId, refresh, state: "revoke" });
 	} catch (error) {
 		console.warn(
 			"[kilo] Failed to record the abandoned Kilo sign-in:",
@@ -800,23 +626,27 @@ async function discardGrant(refresh: string): Promise<void> {
 	}
 	try {
 		await revokeGrant(refresh);
-		await removeRevoke(grantId, refresh);
+		removeGrantFile(grantId);
 	} catch (error) {
 		console.warn(
 			"[kilo] Failed to revoke the abandoned Kilo sign-in:",
 			error instanceof Error ? error.message : error,
 		);
+		// The grant file keeps the revocation; retry while Pi idles.
+		if (existsSync(grantFilePath(grantId))) scheduleRevokeRetry();
 	}
 }
 
 let reconcileAt = 0;
 let reconcileFlight: Promise<void> | undefined;
-
 let revokeRetryTimer: ReturnType<typeof setTimeout> | undefined;
 let revokeRetryDelay = REVOKE_RETRY_BASE_MS;
 
+/** Revocations that may run now: every queued grant except the one Pi stores right now. */
 function pendingRevocations(): number {
-	return readGrantState()?.revoke.length ?? 0;
+	const stored = readStoredKiloCredentials();
+	const storedGrantId = stored ? refreshGrantId(stored.refresh) : undefined;
+	return readGrantFiles().filter((grant) => grant.state === "revoke" && grant.grantId !== storedGrantId).length;
 }
 
 function clearRevokeRetry(): void {
@@ -837,10 +667,11 @@ function scheduleRevokeRetry(): void {
 }
 
 /**
- * Reconciles the recorded grants with Pi's credential store: a pending grant commits when Pi
- * stored it, a credential that disappeared is revoked, and queued revocations are retried until
- * UTS confirms them. A grant that is still stored is never revoked, and an unreadable auth.json
- * is treated as unknown rather than as a sign-out. Background callers never see a rejection.
+ * Reconciles the recorded grants with Pi's credential store: a pending grant becomes active when
+ * Pi stored it, a credential that disappeared is revoked, and queued revocations are retried
+ * until UTS confirms them. Each grant is its own file, so concurrent Pi processes never share a
+ * read-modify-write journal. A grant that is still stored is never revoked, and an unreadable
+ * auth.json is treated as unknown rather than as a sign-out.
  */
 export function reconcileKiloGrants(options: { force?: boolean; local?: boolean } = {}): Promise<void> {
 	const run = async (): Promise<void> => {
@@ -864,7 +695,8 @@ export function reconcileKiloGrants(options: { force?: boolean; local?: boolean 
 		})
 		.catch((error: unknown) => {
 			console.warn("[kilo] Failed to reconcile Kilo sign-ins:", error instanceof Error ? error.message : error);
-			if (pendingRevocations() > 0) scheduleRevokeRetry();
+			// A failed pass may have left pending work unseen: back off and try again regardless.
+			scheduleRevokeRetry();
 		})
 		.finally(() => {
 			if (reconcileFlight === flight) reconcileFlight = undefined;
@@ -874,70 +706,45 @@ export function reconcileKiloGrants(options: { force?: boolean; local?: boolean 
 }
 
 async function reconcileOnce(options: { local?: boolean }): Promise<void> {
-	let candidates: GrantRecord[] = [];
-	await updateGrantState((state) => {
-		// Read Pi's file under the journal lock: a snapshot taken while waiting could predate
-		// a credential another Pi just committed.
-		const storedState = readStoredKiloState();
-		if (storedState.status === "unreadable") return { next: state, changed: false };
-		const stored = storedState.status === "present" ? storedState.credential : undefined;
-		const storedGrantId = stored ? refreshGrantId(stored.refresh) : undefined;
-		const storedGrant = stored && storedGrantId ? { grantId: storedGrantId, refresh: stored.refresh } : undefined;
-		const now = Date.now();
-		let changed = false;
-		const pending: PendingGrant[] = [];
-		const revoke = [...state.revoke];
-		let active = state.active;
-		for (const entry of state.pending) {
-			const local = locallyIssuedGrantIds.has(entry.grantId);
+	const storedState = readStoredKiloState();
+	// A read or parse failure (a mid-write truncation) proves nothing about the stored grant.
+	if (storedState.status === "unreadable") return;
+	const stored = storedState.status === "present" ? storedState.credential : undefined;
+	const storedGrantId = stored ? refreshGrantId(stored.refresh) : undefined;
+	const now = Date.now();
+	const grants = readGrantFiles();
+	const seen = new Set(grants.map((grant) => grant.grantId));
+	for (const grant of grants) {
+		if (grant.grantId === storedGrantId) {
+			if (grant.state !== "active") writeGrantFile({ ...grant, state: "active" });
+			continue;
+		}
+		if (grant.state === "active") {
+			// The stored credential changed or vanished: this grant is now revocable.
+			writeGrantFile({ ...grant, state: "revoke" });
+			continue;
+		}
+		if (grant.state === "pending") {
+			const since = grant.since ?? 0;
+			const local = locallyIssuedGrantIds.has(grant.grantId);
 			const abandoned =
-				now - entry.since > GRANT_PENDING_GRACE_MS ||
-				(local && (options.local === true || now - entry.since > LOCAL_PENDING_GRACE_MS));
-			if (storedGrant && entry.grantId === storedGrant.grantId) {
-				// The pending grant commits: the grant it displaced is now revocable.
-				if (active !== undefined && active.grantId !== entry.grantId) revoke.push(active);
-				active = { grantId: entry.grantId, refresh: entry.refresh };
-				changed = true;
-			} else if (abandoned) {
-				revoke.push({ grantId: entry.grantId, refresh: entry.refresh });
-				changed = true;
-			} else {
-				pending.push(entry);
-			}
+				now - since > GRANT_PENDING_GRACE_MS ||
+				(local && (options.local === true || now - since > LOCAL_PENDING_GRACE_MS));
+			if (abandoned) writeGrantFile({ ...grant, state: "revoke" });
 		}
-		if (active && active.grantId !== storedGrant?.grantId) {
-			revoke.push(active);
-			active = undefined;
-			changed = true;
-		}
-		if (!active && storedGrant) {
-			active = storedGrant;
-			changed = true;
-		}
-		const nextRevoke = mergeGrants(revoke);
-		if (nextRevoke.length !== revoke.length) changed = true;
-		const next: GrantState = {
-			version: 1,
-			pending,
-			...(active ? { active } : {}),
-			revoke: nextRevoke,
-		};
-		candidates = nextRevoke.filter(
-			(entry) =>
-				entry.grantId !== storedGrant?.grantId &&
-				entry.grantId !== active?.grantId &&
-				!pending.some((pendingEntry) => pendingEntry.grantId === entry.grantId),
-		);
-		return { next, changed };
-	});
-	for (const entry of candidates) {
+	}
+	if (storedGrantId && stored && !seen.has(storedGrantId)) {
+		writeGrantFile({ version: 1, grantId: storedGrantId, refresh: stored.refresh, state: "active" });
+	}
+	for (const grant of readGrantFiles()) {
+		if (grant.state !== "revoke" || grant.grantId === storedGrantId) continue;
 		try {
-			await revokeGrant(entry.refresh);
+			await revokeGrant(grant.refresh);
 		} catch (error) {
 			console.warn("[kilo] Failed to revoke the Kilo sign-in:", error instanceof Error ? error.message : error);
 			continue;
 		}
-		await removeRevoke(entry.grantId, entry.refresh);
+		removeGrantFile(grant.grantId);
 	}
 }
 
