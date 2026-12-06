@@ -188,15 +188,17 @@ export async function fetchKiloUsageEntriesResult(
 	if (!response.ok) {
 		return response.status === 429 || response.status >= 500 ? { status: "retryable" } : { status: "failed" };
 	}
-	let data: { usage?: unknown };
+	let payload: unknown;
 	try {
-		data = (await response.json()) as { usage?: unknown };
+		payload = await response.json();
 	} catch (error) {
 		return usageFailure(error);
 	}
-	if (!Array.isArray(data.usage)) return { status: "failed" };
+	if (typeof payload !== "object" || payload === null || !("usage" in payload)) return { status: "failed" };
+	const rows: unknown[] = Array.isArray(payload.usage) ? payload.usage : [];
+	if (!Array.isArray(payload.usage)) return { status: "failed" };
 
-	const entries = data.usage.flatMap((entry) => {
+	const entries = rows.flatMap((entry) => {
 		if (!Value.Check(BaseUsageRow, entry)) return [];
 		const base: BaseUsageRow = Value.Decode(BaseUsageRow, entry);
 		if (!isIsoDate(base.date) || !Number.isFinite(base.total_cost)) return [];

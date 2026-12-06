@@ -791,6 +791,28 @@ describe("loginKilo", () => {
 		await vi.waitFor(() => expect(readState(directory).revoke).toEqual([]));
 	});
 
+	test("revokes a delivered refresh token when its lifetime is missing", async () => {
+		vi.useFakeTimers();
+		const directory = withAuthFile(JSON.stringify({}));
+		const body = await mintResponse().json();
+		const withoutLifetime = { ...body, refresh_token_expires_in: undefined };
+		const fetchMock = fetchSequence([
+			deviceResponse(),
+			new Response(JSON.stringify(withoutLifetime), { status: 200 }),
+			new Response(null, { status: 200 }),
+		]);
+
+		const promise = loginKilo(loginCallbacks());
+		const rejection = expect(promise).rejects.toThrow("Kilo did not issue a refresh grant. Please try again.");
+		await vi.advanceTimersByTimeAsync(5000);
+		await rejection;
+
+		const revokeCall = fetchMock.mock.calls.find(([url]) => url === `${UTS_ISSUER}/revoke`);
+		expect(revokeCall).toBeDefined();
+		expect(formBody(revokeCall?.[1]).get("token")).toBe(refresh);
+		await vi.waitFor(() => expect(readState(directory).revoke).toEqual([]));
+	});
+
 	test("rejects a response that omits one audience", async () => {
 		vi.useFakeTimers();
 		withAuthFile(JSON.stringify({}));
@@ -1187,6 +1209,38 @@ describe("reconcileKiloGrants", () => {
 		await Promise.all([first, second]);
 
 		expect(readState(directory).active).toEqual(replacement);
+	});
+
+	test("retries a queued revocation while idle with backoff", async () => {
+		vi.useFakeTimers();
+		const directory = mkdtempSync(join(tmpdir(), "kilo-auth-test-"));
+		temporaryDirectories.push(directory);
+		vi.stubEnv("PI_CODING_AGENT_DIR", directory);
+		writeState(directory, { version: 1, pending: [], revoke: [primary] });
+		vi.spyOn(console, "warn").mockImplementation(() => undefined);
+		const fetchMock = fetchSequence([
+			oauthError("temporarily_unavailable", 503),
+			oauthError("temporarily_unavailable", 503),
+			oauthError("temporarily_unavailable", 503),
+			new Response(null, { status: 200 }),
+		]);
+
+		const first = reconcileKiloGrants({ force: true });
+		await vi.advanceTimersByTimeAsync(3000);
+		await first;
+		expect(readState(directory).revoke).toEqual([primary]);
+		expect(fetchMock).toHaveBeenCalledTimes(3);
+
+		// The retry is armed 30 seconds after the failed pass.
+		await vi.advanceTimersByTimeAsync(29_999);
+		expect(fetchMock).toHaveBeenCalledTimes(3);
+		await vi.advanceTimersByTimeAsync(1);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(readState(directory).revoke).toEqual([]);
+		expect(fetchMock).toHaveBeenCalledTimes(4);
+		await vi.advanceTimersByTimeAsync(16 * 60_000);
+		expect(fetchMock).toHaveBeenCalledTimes(4);
 	});
 
 	test("never revokes when auth.json is truncated", async () => {

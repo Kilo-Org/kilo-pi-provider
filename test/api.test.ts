@@ -353,6 +353,14 @@ describe("fetchKiloUsageEntriesResult", () => {
 		).resolves.toEqual({ status: "retryable" });
 	});
 
+	test("reports a null payload as failed", async () => {
+		vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(new Response("null", { status: 200 })));
+
+		await expect(
+			fetchKiloUsageEntriesResult({ apiToken: "access-token", gatewayToken: "access-token", kind: "uts" }, "week"),
+		).resolves.toEqual({ status: "failed" });
+	});
+
 	test("returns entries on success", async () => {
 		vi.stubGlobal(
 			"fetch",

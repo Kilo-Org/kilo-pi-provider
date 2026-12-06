@@ -1,14 +1,15 @@
 import { createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import {
 	chmodSync,
-	closeSync,
 	existsSync,
+	linkSync,
 	mkdirSync,
-	openSync,
 	readFileSync,
 	renameSync,
 	rmSync,
 	statSync,
+	unlinkSync,
+	utimesSync,
 	watch,
 	writeFileSync,
 } from "node:fs";
@@ -48,6 +49,9 @@ const GRANT_RECONCILE_INTERVAL_MS = 5000;
 const GRANT_LOCK_RETRY_MS = 50;
 const GRANT_LOCK_TIMEOUT_MS = 2000;
 const GRANT_LOCK_STALE_MS = 30_000;
+const GRANT_LOCK_HEARTBEAT_MS = 5_000;
+const REVOKE_RETRY_BASE_MS = 30_000;
+const REVOKE_RETRY_MAX_MS = 15 * 60_000;
 
 /** A UTS device key is a P-256 private key in PKCS#8 DER, base64url-encoded. */
 const DeviceKey = Type.String({ pattern: DEVICE_KEY_PATTERN });
@@ -375,11 +379,25 @@ function processAlive(pid: number): boolean {
 	}
 }
 
-function releaseGrantLock(path: string, token: string): void {
+interface HeldGrantLock {
+	path: string;
+	/** The unique hard link kept as ownership proof; the lock is another link to this inode. */
+	ownerPath: string;
+	token: string;
+	ino: number;
+	dev: number;
+}
+
+function releaseGrantLock(lock: HeldGrantLock): void {
 	try {
-		if (readLockOwner(path)?.token === token) rmSync(path, { force: true });
+		const current = statSync(lock.path);
+		if (current.ino !== lock.ino || current.dev !== lock.dev) return;
+		if (readLockOwner(lock.path)?.token !== lock.token) return;
+		unlinkSync(lock.path);
 	} catch {
-		// A reclaimer that proved this lock stale owns the decision; leave its file alone.
+		// A reclaimer proved this lock stale and removed it; the path may now be another's.
+	} finally {
+		rmSync(lock.ownerPath, { force: true });
 	}
 }
 
@@ -392,27 +410,18 @@ function reclaimStaleGrantLock(path: string): void {
 	}
 	if (Date.now() - mtime <= GRANT_LOCK_STALE_MS) return;
 	const owner = readLockOwner(path);
-	// A live owner is never stolen, even when it is slow; only a dead pid or an unreadable
-	// owner (a process that died between open and write) is reclaimable.
+	// A live owner is never reclaimed, even when it is slow; only a dead pid or an unreadable
+	// owner (a process that died between creating the inode and writing it) is reclaimable.
 	if (owner !== undefined && processAlive(owner.pid)) return;
-	const reclaimed = `${path}.stale.${process.pid}.${randomUUID()}`;
 	try {
-		renameSync(path, reclaimed);
+		const before = statSync(path);
+		if (owner !== undefined && readLockOwner(path)?.token !== owner.token) return;
+		const current = statSync(path);
+		if (current.ino !== before.ino || current.dev !== before.dev) return;
+		unlinkSync(path);
 	} catch {
-		return;
+		// Another reclaimer won, or a new owner linked its own inode; leave that lock alone.
 	}
-	const moved = readLockOwner(reclaimed);
-	if (owner !== undefined && moved?.token !== owner.token) {
-		// A fresh lock replaced the stale one between the read and the rename. Restore it unless
-		// a third process already acquired the path.
-		try {
-			renameSync(reclaimed, path);
-		} catch {
-			rmSync(reclaimed, { force: true });
-		}
-		return;
-	}
-	rmSync(reclaimed, { force: true });
 }
 
 async function acquireGrantLock(): Promise<() => void> {
@@ -421,20 +430,36 @@ async function acquireGrantLock(): Promise<() => void> {
 	const deadline = Date.now() + GRANT_LOCK_TIMEOUT_MS;
 	for (;;) {
 		const token = randomUUID();
+		const ownerPath = `${path}.owner.${process.pid}.${token}`;
+		writeFileSync(ownerPath, JSON.stringify({ pid: process.pid, token } satisfies GrantLockOwner), {
+			mode: 0o600,
+		});
 		try {
-			const fd = openSync(path, "wx", 0o600);
-			try {
-				writeFileSync(fd, JSON.stringify({ pid: process.pid, token } satisfies GrantLockOwner));
-			} finally {
-				closeSync(fd);
-			}
-			return () => releaseGrantLock(path, token);
+			// link(2) is atomic and fails with EEXIST instead of overwriting another writer's lock.
+			linkSync(ownerPath, path);
 		} catch (error) {
+			rmSync(ownerPath, { force: true });
 			if (!errorCode(error, "EEXIST")) throw error;
 			reclaimStaleGrantLock(path);
 			if (Date.now() >= deadline) throw new KiloAuthError("Kilo sign-in is busy. Please try again.");
 			await abortableSleep(GRANT_LOCK_RETRY_MS);
+			continue;
 		}
+		const info = statSync(ownerPath);
+		const heartbeat = setInterval(() => {
+			try {
+				const now = new Date();
+				utimesSync(ownerPath, now, now);
+			} catch {
+				// The lock was reclaimed; the next release finds another inode and does nothing.
+			}
+		}, GRANT_LOCK_HEARTBEAT_MS);
+		heartbeat.unref?.();
+		const lock: HeldGrantLock = { path, ownerPath, token, ino: info.ino, dev: info.dev };
+		return () => {
+			clearInterval(heartbeat);
+			releaseGrantLock(lock);
+		};
 	}
 }
 
@@ -787,6 +812,30 @@ async function discardGrant(refresh: string): Promise<void> {
 let reconcileAt = 0;
 let reconcileFlight: Promise<void> | undefined;
 
+let revokeRetryTimer: ReturnType<typeof setTimeout> | undefined;
+let revokeRetryDelay = REVOKE_RETRY_BASE_MS;
+
+function pendingRevocations(): number {
+	return readGrantState()?.revoke.length ?? 0;
+}
+
+function clearRevokeRetry(): void {
+	if (revokeRetryTimer === undefined) return;
+	clearTimeout(revokeRetryTimer);
+	revokeRetryTimer = undefined;
+}
+
+/** A queued revocation the issuer could not take yet is retried while Pi idles, with backoff. */
+function scheduleRevokeRetry(): void {
+	if (revokeRetryTimer !== undefined) return;
+	revokeRetryTimer = setTimeout(() => {
+		revokeRetryTimer = undefined;
+		void reconcileKiloGrants({ force: true });
+	}, revokeRetryDelay);
+	revokeRetryTimer.unref?.();
+	revokeRetryDelay = Math.min(revokeRetryDelay * 2, REVOKE_RETRY_MAX_MS);
+}
+
 /**
  * Reconciles the recorded grants with Pi's credential store: a pending grant commits when Pi
  * stored it, a credential that disappeared is revoked, and queued revocations are retried until
@@ -805,8 +854,17 @@ export function reconcileKiloGrants(options: { force?: boolean; local?: boolean 
 		await reconcileOnce(options);
 	};
 	const flight = run()
+		.then(() => {
+			if (pendingRevocations() > 0) {
+				scheduleRevokeRetry();
+			} else {
+				revokeRetryDelay = REVOKE_RETRY_BASE_MS;
+				clearRevokeRetry();
+			}
+		})
 		.catch((error: unknown) => {
 			console.warn("[kilo] Failed to reconcile Kilo sign-ins:", error instanceof Error ? error.message : error);
+			if (pendingRevocations() > 0) scheduleRevokeRetry();
 		})
 		.finally(() => {
 			if (reconcileFlight === flight) reconcileFlight = undefined;
@@ -977,7 +1035,12 @@ async function pollDeviceAuthorization(
 		}
 
 		const refresh = response.refresh_token;
-		if (refresh === undefined || response.refresh_token_expires_in === undefined) {
+		if (refresh === undefined) {
+			throw new KiloAuthError("Kilo did not issue a refresh grant. Please try again.");
+		}
+		if (response.refresh_token_expires_in === undefined) {
+			// The grant is live even though its lifetime is missing: do not leak it.
+			await discardGrant(refresh);
 			throw new KiloAuthError("Kilo did not issue a refresh grant. Please try again.");
 		}
 		try {
