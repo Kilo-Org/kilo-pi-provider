@@ -27,7 +27,7 @@ describe("popup usage API contract", () => {
 			},
 		);
 		expect(fetchMock).toHaveBeenCalledWith(
-			`${KILO_API_BASE}/api/profile/usage?period=year&viewType=organization-id&groupByModel=true`,
+			`${KILO_API_BASE}/api/profile/usage?period=year&viewType=personal&groupByModel=true`,
 			expect.objectContaining({ signal: expect.any(AbortSignal) }),
 		);
 	});

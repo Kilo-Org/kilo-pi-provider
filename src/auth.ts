@@ -1,7 +1,18 @@
 import { createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	closeSync,
+	existsSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@earendil-works/pi-ai";
 import Type from "typebox";
 import Value from "typebox/value";
@@ -11,8 +22,8 @@ export type { KiloAccess } from "./api.ts";
 
 /** The UTS issuer that signs in every Kilo client. */
 const UTS_ISSUER = "https://uts.kiloapps.io";
-/** UTS registers Pi under the CLI's first-party public client: device grant and DPoP, no secret. */
-const UTS_CLIENT_ID = "kilo-cli";
+/** The dedicated first-party public client UTS registers for Pi: device grant and DPoP. */
+const UTS_CLIENT_ID = "kilo-pi";
 const PROFILE_SCOPE = "kilo-api:profile.read";
 const GATEWAY_SCOPE = "kilo-gateway:inference";
 const PROFILE_AUDIENCE = "kilo-api";
@@ -21,20 +32,27 @@ const GRANT_SCOPES = `${PROFILE_SCOPE} ${GATEWAY_SCOPE}`;
 const DEVICE_CODE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 const DEFAULT_POLL_INTERVAL_MS = 5000;
 const SLOW_DOWN_MS = 5000;
+const MAX_BACKOFF_MS = 60_000;
 const HTTP_TIMEOUT_MS = 10_000;
 const ACCESS_VALIDITY_MARGIN_MS = 60_000;
 const MAX_TRANSIENT_RETRIES = 2;
 const REFRESH_TOKEN_PATTERN = "^kilo_rt_[A-Za-z0-9_-]{65}$";
 const DEVICE_KEY_PATTERN = "^[A-Za-z0-9_-]+$";
-/** Remembers the live refresh grant so a sign-out can revoke it (Pi owns and deletes auth.json). */
-const GRANT_MARKER_FILE = "kilo-uts-grant.json";
+/** A login's grant is abandoned only after the device code and commit window have passed. */
+const GRANT_PENDING_GRACE_MS = 15 * 60_000;
+const GRANT_STATE_FILE = "kilo-uts-grants.json";
+const GRANT_RECONCILE_INTERVAL_MS = 5000;
+const GRANT_LOCK_RETRY_MS = 50;
+const GRANT_LOCK_TIMEOUT_MS = 2000;
+const GRANT_LOCK_STALE_MS = 30_000;
 
 /** A UTS device key is a P-256 private key in PKCS#8 DER, base64url-encoded. */
 const DeviceKey = Type.String({ pattern: DEVICE_KEY_PATTERN });
+const RefreshToken = Type.String({ pattern: REFRESH_TOKEN_PATTERN });
 
 const KiloCredentialFields = Type.Object(
 	{
-		refresh: Type.String({ pattern: REFRESH_TOKEN_PATTERN }),
+		refresh: RefreshToken,
 		access: Type.String({ minLength: 1 }),
 		apiAccess: Type.String({ minLength: 1 }),
 		dpopKey: DeviceKey,
@@ -53,10 +71,28 @@ const AuthFile = Type.Object(
 	{ additionalProperties: true },
 );
 
-const GrantMarker = Type.Object(
-	{ refresh: Type.String({ pattern: REFRESH_TOKEN_PATTERN }) },
+const GrantRecord = Type.Object(
+	{ grantId: Type.String({ minLength: 1 }), refresh: RefreshToken },
 	{ additionalProperties: true },
 );
+type GrantRecord = Type.Static<typeof GrantRecord>;
+
+const PendingGrant = Type.Object(
+	{ grantId: Type.String({ minLength: 1 }), refresh: RefreshToken, since: Type.Number() },
+	{ additionalProperties: true },
+);
+type PendingGrant = Type.Static<typeof PendingGrant>;
+
+const GrantState = Type.Object(
+	{
+		version: Type.Literal(1),
+		pending: Type.Array(PendingGrant),
+		active: Type.Optional(GrantRecord),
+		revoke: Type.Array(GrantRecord),
+	},
+	{ additionalProperties: true },
+);
+type GrantState = Type.Static<typeof GrantState>;
 
 const DeviceAuthorization = Type.Object(
 	{
@@ -88,7 +124,7 @@ const TokenResponse = Type.Object(
 		expires_in: Type.Integer({ minimum: 1 }),
 		scope: Type.String({ minLength: 1 }),
 		issued_tokens: Type.Array(IssuedToken, { minItems: 1 }),
-		refresh_token: Type.Optional(Type.String({ minLength: 1 })),
+		refresh_token: Type.Optional(RefreshToken),
 		refresh_token_expires_in: Type.Optional(Type.Integer({ minimum: 1 })),
 	},
 	{ additionalProperties: true },
@@ -136,11 +172,11 @@ class KiloAuthError extends Error {
 	}
 }
 
+const INVALID_CREDENTIAL_MESSAGE = "Kilo sign-in uses an outdated credential. Run /login kilo to sign in again.";
+
 function invalidResponse(): KiloAuthError {
 	return new KiloAuthError("Kilo returned an invalid sign-in response. Please try again.");
 }
-
-const INVALID_CREDENTIAL_MESSAGE = "Kilo sign-in uses an outdated credential. Run /login kilo to sign in again.";
 
 function invalidCredential(): KiloAuthError {
 	return new KiloAuthError(INVALID_CREDENTIAL_MESSAGE);
@@ -150,12 +186,20 @@ function temporarilyUnavailable(): KiloAuthError {
 	return new KiloAuthError("Kilo sign-in is temporarily unavailable. Please try again.", { retryable: true });
 }
 
+function errorCode(error: unknown, code: string): boolean {
+	return error instanceof Error && "code" in error && error.code === code;
+}
+
 export function getEnvOrganizationId(): string | undefined {
 	return process.env.KILO_ORG_ID || process.env.KILOCODE_ORGANIZATION_ID;
 }
 
 export function getAgentDir(): string {
-	return process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+	const configured = process.env.PI_CODING_AGENT_DIR;
+	if (!configured) return join(homedir(), ".pi", "agent");
+	if (configured === "~") return homedir();
+	if (configured.startsWith("~/")) return join(homedir(), configured.slice(2));
+	return configured;
 }
 
 function parseCredential(value: unknown): KiloCredentialFields | undefined {
@@ -191,49 +235,91 @@ export function getEffectiveOrganizationId(credentials?: OrganizationCredential)
 	return getCredentialOrganizationId(credentials) ?? getEnvOrganizationId();
 }
 
-function grantMarkerPath(): string {
-	return join(getAgentDir(), GRANT_MARKER_FILE);
+function grantStatePath(): string {
+	return join(getAgentDir(), GRANT_STATE_FILE);
 }
 
-function readGrantMarker(): string | undefined {
+function emptyGrantState(): GrantState {
+	return { version: 1, pending: [], revoke: [] };
+}
+
+function readGrantState(): GrantState {
 	try {
-		const path = grantMarkerPath();
-		if (!existsSync(path)) return undefined;
-		const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-		return Value.Decode(GrantMarker, parsed).refresh;
+		const path = grantStatePath();
+		if (!existsSync(path)) return emptyGrantState();
+		return Value.Decode(GrantState, JSON.parse(readFileSync(path, "utf8")));
 	} catch {
-		return undefined;
+		return emptyGrantState();
 	}
 }
 
-function writeGrantMarker(refresh: string): void {
+/** Writes the state through a same-directory temp file: a reader sees the old or the new file. */
+function writeGrantState(state: GrantState): void {
+	const path = grantStatePath();
+	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+	const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
 	try {
-		mkdirSync(getAgentDir(), { recursive: true, mode: 0o700 });
-		writeFileSync(grantMarkerPath(), JSON.stringify({ refresh }), { mode: 0o600 });
-	} catch (error) {
-		console.warn("[kilo] Failed to record the Kilo sign-in grant:", error instanceof Error ? error.message : error);
+		writeFileSync(temporary, JSON.stringify(state), { mode: 0o600 });
+		chmodSync(temporary, 0o600);
+		renameSync(temporary, path);
+		chmodSync(path, 0o600);
+	} finally {
+		rmSync(temporary, { force: true });
 	}
 }
 
-function removeGrantMarker(): void {
-	try {
-		rmSync(grantMarkerPath(), { force: true });
-	} catch {
-		// The next sign-in revokes the recorded grant anyway.
+async function acquireGrantLock(): Promise<() => void> {
+	const path = `${grantStatePath()}.lock`;
+	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+	const deadline = Date.now() + GRANT_LOCK_TIMEOUT_MS;
+	for (;;) {
+		try {
+			closeSync(openSync(path, "wx", 0o600));
+			return () => {
+				try {
+					rmSync(path, { force: true });
+				} catch {
+					// A stale lock is removed by its next holder.
+				}
+			};
+		} catch (error) {
+			if (!errorCode(error, "EEXIST")) throw error;
+			try {
+				if (Date.now() - statSync(path).mtimeMs > GRANT_LOCK_STALE_MS) rmSync(path, { force: true });
+			} catch {
+				// The holder released the lock between the open and the stat.
+			}
+			if (Date.now() >= deadline) throw new KiloAuthError("Kilo sign-in is busy. Please try again.");
+			await abortableSleep(GRANT_LOCK_RETRY_MS);
+		}
 	}
 }
 
-/** True when Pi still holds any Kilo OAuth credential, UTS-shaped or not. */
-function hasStoredKiloEntry(): boolean {
-	const authPath = join(getAgentDir(), "auth.json");
-	if (!existsSync(authPath)) return false;
+type StateChange = { next: GrantState; changed: boolean };
+
+async function updateGrantState(change: (state: GrantState) => StateChange): Promise<void> {
+	const release = await acquireGrantLock();
 	try {
-		const parsed: unknown = JSON.parse(readFileSync(authPath, "utf8"));
-		if (typeof parsed !== "object" || parsed === null) return true;
-		return "kilo" in parsed;
-	} catch {
-		return true;
+		const current = readGrantState();
+		const { next, changed } = change(current);
+		if (changed) writeGrantState(next);
+	} finally {
+		release();
 	}
+}
+
+function mergeGrants(...groups: readonly (readonly GrantRecord[])[]): GrantRecord[] {
+	const seen = new Set<string>();
+	const merged: GrantRecord[] = [];
+	for (const group of groups) {
+		for (const grant of group) {
+			const key = `${grant.grantId}|${grant.refresh}`;
+			if (seen.has(key)) continue;
+			seen.add(key);
+			merged.push({ grantId: grant.grantId, refresh: grant.refresh });
+		}
+	}
+	return merged;
 }
 
 function base64urlJson(value: unknown): string {
@@ -317,15 +403,27 @@ async function postForm(path: string, body: URLSearchParams, key?: string, signa
 	const timeout = AbortSignal.timeout(HTTP_TIMEOUT_MS);
 	const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
 	try {
-		return await fetch(url, { method: "POST", headers, body, signal: requestSignal });
+		const response = await fetch(url, {
+			method: "POST",
+			headers,
+			body,
+			signal: requestSignal,
+			// A credential-bearing POST never follows a redirect to another origin.
+			redirect: "manual",
+		});
+		if (response.status >= 300 && response.status < 400) {
+			throw new KiloAuthError("Kilo sign-in was redirected. Please try again.");
+		}
+		return response;
 	} catch (error) {
-		if (signal?.aborted) throw new Error("Login cancelled");
+		if (signal?.aborted) throw error;
+		if (error instanceof KiloAuthError) throw error;
 		if (error instanceof Error && error.name === "TimeoutError") throw temporarilyUnavailable();
 		throw temporarilyUnavailable();
 	}
 }
 
-/** Replays a request the issuer marked transient, at most `MAX_TRANSIENT_RETRIES` times. */
+/** Replays a request the issuer marked transient, honoring its Retry-After. */
 async function withTransientRetry<T>(run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
 	for (let attempt = 0; ; attempt += 1) {
 		try {
@@ -333,7 +431,8 @@ async function withTransientRetry<T>(run: () => Promise<T>, signal?: AbortSignal
 		} catch (error) {
 			if (!(error instanceof KiloAuthError) || !error.retryable) throw error;
 			if (attempt >= MAX_TRANSIENT_RETRIES) throw temporarilyUnavailable();
-			await abortableSleep(1000 * 2 ** attempt, signal);
+			const backoff = Math.max(1000 * 2 ** attempt, error.retryAfterMs);
+			await abortableSleep(Math.min(backoff, MAX_BACKOFF_MS), signal);
 		}
 	}
 }
@@ -357,10 +456,10 @@ async function requestTokens(body: URLSearchParams, key: string, signal?: AbortS
 }
 
 function decodeClaims(token: string): AccessTokenClaims {
-	const payload = token.split(".")[1];
-	if (payload === undefined) throw invalidResponse();
+	const segments = token.split(".");
+	if (segments.length !== 3 || segments.some((segment) => segment.length === 0)) throw invalidResponse();
 	try {
-		const claims: unknown = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+		const claims: unknown = JSON.parse(Buffer.from(segments[1] ?? "", "base64url").toString("utf8"));
 		return Value.Decode(AccessTokenClaims, claims);
 	} catch {
 		throw invalidResponse();
@@ -376,7 +475,7 @@ function refreshGrantId(refresh: string): string | undefined {
 }
 
 interface MintedAccess {
-	/** The Kilo API token: profile, usage and balance. */
+	/** The Kilo API token: personal profile, usage and balance. */
 	profileToken: string;
 	/** The AI gateway token: inference and the model catalog. */
 	gatewayToken: string;
@@ -402,6 +501,8 @@ function selectTokens(response: TokenResponse, refresh: string): MintedAccess {
 		gatewayClaims.iss === UTS_ISSUER &&
 		profileClaims.client_id === UTS_CLIENT_ID &&
 		gatewayClaims.client_id === UTS_CLIENT_ID &&
+		profileClaims.aud === PROFILE_AUDIENCE &&
+		gatewayClaims.aud === GATEWAY_AUDIENCE &&
 		profileClaims.scope === PROFILE_SCOPE &&
 		gatewayClaims.scope === GATEWAY_SCOPE &&
 		profileClaims.sub === gatewayClaims.sub &&
@@ -435,41 +536,155 @@ async function revokeGrant(refresh: string, signal?: AbortSignal): Promise<void>
 		if (!response.ok) {
 			throw new KiloAuthError(`Failed to sign out of Kilo (HTTP ${response.status}).`, {
 				status: response.status,
+				retryAfterMs: retryAfterMs(response.headers.get("Retry-After")),
 				retryable: response.status >= 500,
 			});
 		}
 	}, signal);
 }
 
-/** Revokes the grant a stored credential names before a new sign-in replaces it. */
-async function revokeStoredKiloGrant(): Promise<void> {
-	const refresh = readStoredKiloCredentials()?.refresh ?? readGrantMarker();
-	if (refresh === undefined) return;
+async function removeRevoke(grantId: string, refresh: string): Promise<void> {
+	await updateGrantState((state) => {
+		const revoke = state.revoke.filter((entry) => entry.grantId !== grantId || entry.refresh !== refresh);
+		return { next: { ...state, revoke }, changed: revoke.length !== state.revoke.length };
+	});
+}
+
+/** Records a minted grant as pending until Pi commits it to auth.json. */
+async function recordNewGrant(refresh: string): Promise<void> {
+	const grantId = refreshGrantId(refresh);
+	if (grantId === undefined) throw invalidResponse();
+	const previous = readStoredKiloCredentials();
+	const previousGrantId = previous ? refreshGrantId(previous.refresh) : undefined;
 	try {
-		await revokeGrant(refresh);
+		await updateGrantState((state) => {
+			const pending = state.pending.filter((entry) => entry.grantId !== grantId);
+			pending.push({ grantId, refresh, since: Date.now() });
+			const revoke = [...state.revoke];
+			if (previous && previousGrantId && previousGrantId !== grantId) {
+				revoke.push({ grantId: previousGrantId, refresh: previous.refresh });
+			}
+			return {
+				next: {
+					version: 1,
+					pending,
+					...(state.active ? { active: state.active } : {}),
+					revoke: mergeGrants(revoke),
+				},
+				changed: true,
+			};
+		});
+	} catch (error) {
+		console.warn("[kilo] Failed to record the Kilo sign-in grant:", error instanceof Error ? error.message : error);
+		throw new KiloAuthError("Kilo sign-in could not be recorded. Please try again.");
+	}
+}
+
+/** Queues a grant the login issued but will never hand to Pi, then revokes it now. */
+async function discardGrant(refresh: string): Promise<void> {
+	const grantId = refreshGrantId(refresh);
+	if (grantId === undefined) return;
+	try {
+		await updateGrantState((state) => ({
+			next: {
+				version: 1,
+				pending: state.pending.filter((entry) => entry.grantId !== grantId),
+				...(state.active ? { active: state.active } : {}),
+				revoke: mergeGrants([...state.revoke, { grantId, refresh }]),
+			},
+			changed: true,
+		}));
 	} catch (error) {
 		console.warn(
-			"[kilo] Failed to revoke the previous Kilo sign-in:",
+			"[kilo] Failed to record the abandoned Kilo sign-in:",
 			error instanceof Error ? error.message : error,
 		);
 	}
-	removeGrantMarker();
-}
-
-/**
- * Revokes the grant a completed sign-out left behind. Pi deletes the credential from auth.json
- * without telling extensions, so the marker written at sign-in is the only record of the grant.
- */
-export async function revokeAbandonedKiloGrant(): Promise<void> {
-	const refresh = readGrantMarker();
-	if (refresh === undefined || hasStoredKiloEntry()) return;
 	try {
 		await revokeGrant(refresh);
+		await removeRevoke(grantId, refresh);
 	} catch (error) {
-		console.warn("[kilo] Failed to revoke the Kilo sign-in:", error instanceof Error ? error.message : error);
-		return;
+		console.warn(
+			"[kilo] Failed to revoke the abandoned Kilo sign-in:",
+			error instanceof Error ? error.message : error,
+		);
 	}
-	removeGrantMarker();
+}
+
+let reconcileAt = 0;
+let reconcileFlight: Promise<void> | undefined;
+
+/**
+ * Reconciles the recorded grants with Pi's credential store: a pending grant commits when Pi
+ * stored it, a credential that disappeared is revoked, and queued revocations are retried until
+ * UTS confirms them. A grant that is still stored is never revoked.
+ */
+export function reconcileKiloGrants(options: { force?: boolean } = {}): Promise<void> {
+	if (reconcileFlight) return reconcileFlight;
+	if (!options.force && Date.now() < reconcileAt) return Promise.resolve();
+	reconcileAt = Date.now() + GRANT_RECONCILE_INTERVAL_MS;
+	reconcileFlight = reconcileOnce().finally(() => {
+		reconcileFlight = undefined;
+	});
+	return reconcileFlight;
+}
+
+async function reconcileOnce(): Promise<void> {
+	const stored = readStoredKiloCredentials();
+	const storedGrantId = stored ? refreshGrantId(stored.refresh) : undefined;
+	const storedGrant = stored && storedGrantId ? { grantId: storedGrantId, refresh: stored.refresh } : undefined;
+	const now = Date.now();
+	let candidates: GrantRecord[] = [];
+	await updateGrantState((state) => {
+		let changed = false;
+		const pending: PendingGrant[] = [];
+		const revoke = [...state.revoke];
+		let active = state.active;
+		for (const entry of state.pending) {
+			if (storedGrant && entry.grantId === storedGrant.grantId) {
+				active = { grantId: entry.grantId, refresh: entry.refresh };
+				changed = true;
+			} else if (now - entry.since > GRANT_PENDING_GRACE_MS) {
+				revoke.push({ grantId: entry.grantId, refresh: entry.refresh });
+				changed = true;
+			} else {
+				pending.push(entry);
+			}
+		}
+		if (active && active.grantId !== storedGrant?.grantId) {
+			revoke.push(active);
+			active = undefined;
+			changed = true;
+		}
+		if (!active && storedGrant) {
+			active = storedGrant;
+			changed = true;
+		}
+		const nextRevoke = mergeGrants(revoke);
+		if (nextRevoke.length !== revoke.length) changed = true;
+		const next: GrantState = {
+			version: 1,
+			pending,
+			...(active ? { active } : {}),
+			revoke: nextRevoke,
+		};
+		candidates = nextRevoke.filter(
+			(entry) =>
+				entry.grantId !== storedGrant?.grantId &&
+				entry.grantId !== active?.grantId &&
+				!pending.some((pendingEntry) => pendingEntry.grantId === entry.grantId),
+		);
+		return { next, changed };
+	});
+	for (const entry of candidates) {
+		try {
+			await revokeGrant(entry.refresh);
+		} catch (error) {
+			console.warn("[kilo] Failed to revoke the Kilo sign-in:", error instanceof Error ? error.message : error);
+			continue;
+		}
+		await removeRevoke(entry.grantId, entry.refresh);
+	}
 }
 
 async function startDeviceAuthorization(signal?: AbortSignal): Promise<DeviceAuthorization> {
@@ -516,6 +731,7 @@ async function pollDeviceAuthorization(
 ): Promise<CompletedLogin> {
 	const deadline = Date.now() + device.expires_in * 1000;
 	let interval = (device.interval ?? DEFAULT_POLL_INTERVAL_MS / 1000) * 1000;
+	let backoff = interval;
 	let delay = interval;
 	const body = new URLSearchParams({
 		client_id: UTS_CLIENT_ID,
@@ -537,11 +753,13 @@ async function pollDeviceAuthorization(
 			if (!(error instanceof KiloAuthError)) throw error;
 			if (callbacks.signal?.aborted) throw new Error("Login cancelled");
 			if (error.code === "authorization_pending") {
+				backoff = interval;
 				delay = interval;
 				continue;
 			}
 			if (error.code === "slow_down") {
 				interval += SLOW_DOWN_MS;
+				backoff = interval;
 				delay = Math.max(interval, error.retryAfterMs);
 				continue;
 			}
@@ -552,7 +770,8 @@ async function pollDeviceAuthorization(
 				throw new KiloAuthError("Authorization code expired. Please try again.");
 			}
 			if (error.retryable) {
-				delay = Math.max(interval, error.retryAfterMs) * 2;
+				backoff = Math.min(backoff * 2, MAX_BACKOFF_MS);
+				delay = Math.max(backoff, error.retryAfterMs);
 				continue;
 			}
 			throw error;
@@ -567,9 +786,12 @@ async function pollDeviceAuthorization(
 }
 
 export async function loginKilo(callbacks: OAuthLoginCallbacks): Promise<KiloCredentials> {
-	await revokeStoredKiloGrant();
 	callbacks.onProgress?.("Starting Kilo sign-in...");
 	const device = await startDeviceAuthorization(callbacks.signal);
+	callbacks.onAuth({
+		url: device.verification_uri,
+		instructions: `Enter code: ${device.user_code}`,
+	});
 	callbacks.onDeviceCode({
 		userCode: device.user_code,
 		verificationUri: device.verification_uri,
@@ -578,19 +800,25 @@ export async function loginKilo(callbacks: OAuthLoginCallbacks): Promise<KiloCre
 	});
 	callbacks.onProgress?.("Waiting for browser authorization...");
 	const key = createDeviceKey();
-	const minted = await pollDeviceAuthorization(device, key, callbacks);
-	callbacks.onProgress?.("Login successful!");
-	const organizationId = await selectKiloOrganization(minted.profileToken, callbacks);
-	const credentials: KiloCredentials = {
-		refresh: minted.refresh,
-		access: minted.gatewayToken,
-		apiAccess: minted.profileToken,
-		dpopKey: key,
-		expires: minted.expires,
-		...(organizationId ? { accountId: organizationId } : {}),
-	};
-	writeGrantMarker(credentials.refresh);
-	return credentials;
+	let minted: CompletedLogin | undefined;
+	try {
+		minted = await pollDeviceAuthorization(device, key, callbacks);
+		callbacks.onProgress?.("Login successful!");
+		const organizationId = await selectKiloOrganization(minted.profileToken, callbacks);
+		const credentials: KiloCredentials = {
+			refresh: minted.refresh,
+			access: minted.gatewayToken,
+			apiAccess: minted.profileToken,
+			dpopKey: key,
+			expires: minted.expires,
+			...(organizationId ? { accountId: organizationId } : {}),
+		};
+		await recordNewGrant(credentials.refresh);
+		return credentials;
+	} catch (error) {
+		if (minted) await discardGrant(minted.refresh);
+		throw error;
+	}
 }
 
 function refreshFailureMessage(error: unknown): string {
@@ -606,14 +834,27 @@ function refreshFailureMessage(error: unknown): string {
 	return error instanceof Error ? error.message : "Failed to refresh Kilo sign-in.";
 }
 
-export async function refreshKiloToken(credentials: OAuthCredentials): Promise<OAuthCredentials> {
+function isTerminalRefreshFailure(error: unknown): boolean {
+	return error instanceof KiloAuthError && !error.retryable && error.status >= 400 && error.status < 500;
+}
+
+export async function refreshKiloToken(credentials: OAuthCredentials, signal?: AbortSignal): Promise<OAuthCredentials> {
 	const stored = parseCredential(credentials);
 	if (stored === undefined) throw new Error(INVALID_CREDENTIAL_MESSAGE);
 	if (credentials.expires - Date.now() > ACCESS_VALIDITY_MARGIN_MS) return credentials;
-	const minted = await refreshAccess(stored.refresh, stored.dpopKey).catch((error: unknown) => {
+	const minted = await refreshAccess(stored.refresh, stored.dpopKey, signal).catch((error: unknown) => {
+		if (signal?.aborted) throw error;
 		throw new Error(refreshFailureMessage(error));
 	});
 	return { ...credentials, access: minted.gatewayToken, apiAccess: minted.profileToken, expires: minted.expires };
+}
+
+/** The API key Pi sends to the provider; a legacy device-auth credential is refused here too. */
+export function kiloApiKey(credentials: OAuthCredentials): string {
+	void reconcileKiloGrants();
+	const stored = parseCredential(credentials);
+	if (stored === undefined) throw new Error(INVALID_CREDENTIAL_MESSAGE);
+	return stored.access;
 }
 
 interface CachedAccess extends MintedAccess {
@@ -629,7 +870,8 @@ let cachedAccess: CachedAccess | undefined;
  * so a stored pair close to expiry is refreshed here: Pi refreshes too, but only when a model
  * request needs a key, and the catalog and usage calls happen outside that path.
  */
-export async function getKiloAccess(): Promise<KiloAccess | undefined> {
+export async function getKiloAccess(signal?: AbortSignal): Promise<KiloAccess | undefined> {
+	void reconcileKiloGrants();
 	const credentials = readStoredKiloCredentials();
 	const organizationId = getEffectiveOrganizationId(credentials);
 	if (credentials === undefined) {
@@ -654,12 +896,14 @@ export async function getKiloAccess(): Promise<KiloAccess | undefined> {
 		return { apiToken: credentials.apiAccess, gatewayToken: credentials.access, organizationId };
 	}
 	try {
-		const minted = await refreshAccess(credentials.refresh, credentials.dpopKey);
+		const minted = await refreshAccess(credentials.refresh, credentials.dpopKey, signal);
 		cachedAccess = { refresh: credentials.refresh, sourceAccess: credentials.access, ...minted };
 		return { apiToken: minted.profileToken, gatewayToken: minted.gatewayToken, organizationId };
 	} catch (error) {
-		// Keep the stored tokens so the caller sees the API's 401 rather than a false sign-out.
+		if (signal?.aborted) return undefined;
 		console.warn("[kilo] Failed to refresh Kilo sign-in:", refreshFailureMessage(error));
+		if (isTerminalRefreshFailure(error)) return undefined;
+		if (credentials.expires <= Date.now()) return undefined;
 		return { apiToken: credentials.apiAccess, gatewayToken: credentials.access, organizationId };
 	}
 }

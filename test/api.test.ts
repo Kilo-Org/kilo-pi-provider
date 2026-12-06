@@ -5,6 +5,7 @@ import {
 	fetchKiloProfile,
 	fetchKiloUsageEntries,
 	KILO_API_BASE,
+	KILO_GATEWAY_BASE,
 	KILO_ORG_HEADER,
 	withOrganizationHeader,
 } from "../src/api.ts";
@@ -62,7 +63,7 @@ describe("fetchKiloModelCatalog", () => {
 		await expect(fetchKiloModelCatalog()).resolves.toEqual(catalog);
 
 		expect(timeout).toHaveBeenCalledWith(10_000);
-		expect(fetchMock).toHaveBeenCalledWith(`${KILO_API_BASE}/api/gateway/models`, {
+		expect(fetchMock).toHaveBeenCalledWith(`${KILO_GATEWAY_BASE}/models`, {
 			headers: { "Content-Type": "application/json", "User-Agent": "pi-kilo-provider" },
 			signal: timeout.mock.results[0]?.value,
 		});
@@ -75,7 +76,7 @@ describe("fetchKiloModelCatalog", () => {
 		await fetchKiloModelCatalog({ token: "access-token" });
 
 		expect(fetchMock).toHaveBeenCalledWith(
-			`${KILO_API_BASE}/api/gateway/models`,
+			`${KILO_GATEWAY_BASE}/models`,
 			expect.objectContaining({
 				headers: {
 					Authorization: "Bearer access-token",
@@ -93,7 +94,7 @@ describe("fetchKiloModelCatalog", () => {
 		await fetchKiloModelCatalog({ token: "access-token", organizationId: "team/one" });
 
 		expect(fetchMock).toHaveBeenCalledWith(
-			`${KILO_API_BASE}/api/organizations/team%2Fone/models`,
+			`${KILO_GATEWAY_BASE}/models`,
 			expect.objectContaining({
 				headers: {
 					Authorization: "Bearer access-token",
@@ -216,7 +217,7 @@ describe("fetchKiloUsageEntries", () => {
 		);
 	});
 
-	test("requests organization usage with its view and header", async () => {
+	test("keeps a selected organization out of the personal usage read", async () => {
 		const fetchMock = vi
 			.fn<typeof fetch>()
 			.mockResolvedValue(new Response(JSON.stringify({ usage: [] }), { status: 200 }));
@@ -228,14 +229,10 @@ describe("fetchKiloUsageEntries", () => {
 		);
 
 		expect(fetchMock).toHaveBeenCalledWith(
-			`${KILO_API_BASE}/api/profile/usage?period=month&viewType=organization-id`,
-			expect.objectContaining({
-				headers: {
-					Authorization: "Bearer access-token",
-					"X-KiloCode-OrganizationId": "organization-id",
-				},
-			}),
+			`${KILO_API_BASE}/api/profile/usage?period=month&viewType=personal`,
+			expect.objectContaining({ headers: { Authorization: "Bearer access-token" } }),
 		);
+		expect(fetchMock.mock.calls[0]?.[1]?.headers).not.toHaveProperty(KILO_ORG_HEADER);
 	});
 
 	test.each([
@@ -268,24 +265,7 @@ describe("fetchKiloBalance", () => {
 		});
 	});
 
-	test("includes the organization header when supplied", async () => {
-		const fetchMock = vi
-			.fn<typeof fetch>()
-			.mockResolvedValue(new Response(JSON.stringify({ balance: 12.34 }), { status: 200 }));
-		vi.stubGlobal("fetch", fetchMock);
-
-		await fetchKiloBalance("access-token", "organization-id");
-
-		expect(fetchMock).toHaveBeenCalledWith(`${KILO_API_BASE}/api/profile/balance`, {
-			headers: {
-				Authorization: "Bearer access-token",
-				"Content-Type": "application/json",
-				"X-KiloCode-OrganizationId": "organization-id",
-			},
-		});
-	});
-
-	test("omits the organization header when absent", async () => {
+	test("never sends an organization header", async () => {
 		const fetchMock = vi
 			.fn<typeof fetch>()
 			.mockResolvedValue(new Response(JSON.stringify({ balance: 12.34 }), { status: 200 }));

@@ -51,7 +51,7 @@ You can also set `KILO_API_KEY` directly instead of using the login flow. Set `K
 
 ### Usage popup
 
-Run `/kilo-usage` in the interactive TUI after signing in to inspect usage for your personal account or the selected organization. It makes one on-demand yearly grouped request—there is no polling—and summarizes UTC day, week, month, and calendar-year periods.
+Run `/kilo-usage` in the interactive TUI after signing in to inspect your personal usage. It makes one on-demand yearly grouped request—there is no polling—and summarizes UTC day, week, month, and calendar-year periods. A selected organization still bills and filters models; usage reads stay personal because a device sign-in grants no organization-bound profile access.
 
 The **Usage** tab shows USD spend plus input, output, cache-read, and cache-write tokens. Press `Tab`, `Shift+Tab`, or the arrow keys to switch to **Models**, which aggregates the current UTC year by model. Press `Esc` or `Ctrl+C` to close the popup.
 

@@ -76,11 +76,36 @@ describe("/kilo-usage command", () => {
 		expect(context.ui.notify).toHaveBeenCalledWith(expect.any(String), "warning");
 	});
 
-	test("rejects unauthenticated TUI invocation with a notification", async () => {
-		const context = createContext("tui", true);
+	test("shows a sign-in message when the refresh yields no access", async () => {
+		const harness = createCustomUiHarness();
 		const handler = createUsageCommandHandler({ getAccess: async () => undefined });
-		await handler(context);
-		expect(context.ui.notify).toHaveBeenCalledWith(expect.any(String), "warning");
+		const running = handler({ hasUI: true, mode: "tui", ui: harness.ui });
+
+		await vi.waitFor(() =>
+			expect(harness.mounted()?.render(80).join("\n")).toContain("Sign in to Kilo to view usage."),
+		);
+		harness.mounted()?.handleInput("\x1b");
+		await running;
+	});
+
+	test("cancels a stalled token refresh when the popup closes", async () => {
+		const harness = createCustomUiHarness();
+		let aborted = false;
+		const getAccess = (signal?: AbortSignal) =>
+			new Promise<undefined>((resolve) => {
+				signal?.addEventListener("abort", () => {
+					aborted = true;
+					resolve(undefined);
+				});
+			});
+		const handler = createUsageCommandHandler({ getAccess });
+
+		const running = handler({ hasUI: true, mode: "tui", ui: harness.ui });
+		await vi.waitFor(() => expect(harness.mounted()).toBeDefined());
+		expect(aborted).toBe(false);
+		harness.mounted()?.handleInput("\x1b");
+		await running;
+		expect(aborted).toBe(true);
 	});
 
 	test("renders loaded usage while the overlay stays open until Escape", async () => {
@@ -101,6 +126,7 @@ describe("/kilo-usage command", () => {
 			settled = true;
 		});
 		await vi.waitFor(() => expect(harness.mounted()).toBeDefined());
+		await vi.waitFor(() => expect(fetchUsageEntries).toHaveBeenCalledTimes(1));
 		expect(harness.mounted()?.render(80).join("\n")).toMatch(/loading/i);
 		resolveFetch([{ date: "2026-08-22", totalCostMicrodollars: 1 }]);
 		await vi.waitFor(() => expect(harness.requestRender).toHaveBeenCalled());
@@ -128,6 +154,7 @@ describe("/kilo-usage command", () => {
 		});
 		const running = handler({ hasUI: true, mode: "tui", ui: harness.ui });
 		await vi.waitFor(() => expect(harness.mounted()).toBeDefined());
+		await vi.waitFor(() => expect(fetchUsageEntries).toHaveBeenCalledTimes(1));
 		harness.mounted()?.handleInput("\x1b");
 		await running;
 		expect(aborted).toBe(true);
@@ -162,7 +189,7 @@ describe("/kilo-usage command", () => {
 			overlay: true,
 			overlayOptions: { anchor: "center" },
 		});
-		expect(fetchUsageEntries).toHaveBeenCalledTimes(1);
+		await vi.waitFor(() => expect(fetchUsageEntries).toHaveBeenCalledTimes(1));
 		expect(fetchUsageEntries).toHaveBeenCalledWith(
 			{ apiToken: "access-token", gatewayToken: "access-token", organizationId: "organization-id" },
 			"year",

@@ -2,8 +2,10 @@ import Type from "typebox";
 import Value from "typebox/value";
 import type { OpenRouterModel } from "./models.ts";
 
+/** The Kilo API (web app) origin: profile, usage and balance. */
 export const KILO_API_BASE = process.env.KILO_API_URL || "https://api.kilo.ai";
-export const KILO_GATEWAY_BASE = `${KILO_API_BASE}/api/gateway`;
+/** The AI gateway's canonical origin: model catalogs and inference for a `kilo-gateway` token. */
+export const KILO_GATEWAY_BASE = process.env.KILO_GATEWAY_URL || "https://ai-gateway.kilo.ai/api/v1";
 const KILO_PROFILE_ENDPOINT = `${KILO_API_BASE}/api/profile`;
 export const KILO_ORG_HEADER = "X-KiloCode-OrganizationId";
 const MODELS_FETCH_TIMEOUT_MS = 10_000;
@@ -39,9 +41,9 @@ export async function fetchKiloModelCatalog(request: KiloModelCatalogRequest = {
 		headers.Authorization = `Bearer ${request.token}`;
 	}
 	const { organizationId } = request;
-	const modelsUrl = organizationId
-		? `${KILO_API_BASE}/api/organizations/${encodeURIComponent(organizationId)}/models`
-		: `${KILO_GATEWAY_BASE}/models`;
+	// The gateway's personal catalog reads the selected organization from the header and answers
+	// with that organization's catalog after a membership check, so one endpoint serves both.
+	const modelsUrl = `${KILO_GATEWAY_BASE}/models`;
 
 	const response = await fetch(modelsUrl, {
 		headers: withOrganizationHeader(headers, organizationId),
@@ -136,13 +138,13 @@ export async function fetchKiloUsageEntries(
 	options: KiloUsageRequestOptions = {},
 ): Promise<KiloUsageEntry[] | null> {
 	try {
-		const viewType = access.organizationId ?? "personal";
-		const query = new URLSearchParams({ period, viewType });
+		// A device-grant credential is personal: an organization view needs an org-bound token.
+		const query = new URLSearchParams({ period, viewType: "personal" });
 		if (options.groupByModel) query.set("groupByModel", "true");
 		const timeout = AbortSignal.timeout(USAGE_FETCH_TIMEOUT_MS);
 		const signal = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
 		const response = await fetch(`${KILO_PROFILE_ENDPOINT}/usage?${query}`, {
-			headers: withOrganizationHeader({ Authorization: `Bearer ${access.apiToken}` }, access.organizationId),
+			headers: { Authorization: `Bearer ${access.apiToken}` },
 			signal,
 		});
 		if (!response.ok) return null;
@@ -177,16 +179,13 @@ export async function fetchKiloUsageEntries(
 	}
 }
 
-export async function fetchKiloBalance(token: string, organizationId?: string): Promise<number | null> {
+export async function fetchKiloBalance(token: string): Promise<number | null> {
 	try {
 		const response = await fetch(`${KILO_PROFILE_ENDPOINT}/balance`, {
-			headers: withOrganizationHeader(
-				{
-					Authorization: `Bearer ${token}`,
-					"Content-Type": "application/json",
-				},
-				organizationId,
-			),
+			headers: {
+				Authorization: `Bearer ${token}`,
+				"Content-Type": "application/json",
+			},
 		});
 
 		if (!response.ok) {
