@@ -146,54 +146,86 @@ function isIsoDate(value: unknown): value is string {
 	return !Number.isNaN(date.valueOf()) && date.toISOString().slice(0, 10) === value;
 }
 
+export type KiloUsageResult =
+	| { status: "ok"; entries: KiloUsageEntry[] }
+	/** A 5xx, rate limit, timeout or network failure: retrying can succeed. */
+	| { status: "retryable" }
+	/** A refusal or an unusable payload: retrying alone will not help. */
+	| { status: "failed" };
+
+function usageFailure(error: unknown): KiloUsageResult {
+	if (
+		error instanceof Error &&
+		(error.name === "AbortError" || error.name === "TimeoutError" || error instanceof TypeError)
+	) {
+		return { status: "retryable" };
+	}
+	return { status: "failed" };
+}
+
+export async function fetchKiloUsageEntriesResult(
+	access: KiloAccess,
+	period: KiloUsageFetchPeriod,
+	options: KiloUsageRequestOptions = {},
+): Promise<KiloUsageResult> {
+	// An API key keeps the organization view it always had. A UTS device-grant credential is
+	// personal (UTS binds an organization only at browser authorization), so its reads stay
+	// personal and the UI says so.
+	const organizationView = access.kind === "api-key" ? access.organizationId : undefined;
+	const query = new URLSearchParams({ period, viewType: organizationView ?? "personal" });
+	if (options.groupByModel) query.set("groupByModel", "true");
+	const timeout = AbortSignal.timeout(USAGE_FETCH_TIMEOUT_MS);
+	const signal = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
+	let response: Response;
+	try {
+		response = await fetch(`${KILO_PROFILE_ENDPOINT}/usage?${query}`, {
+			headers: withOrganizationHeader({ Authorization: `Bearer ${access.apiToken}` }, organizationView),
+			signal,
+		});
+	} catch (error) {
+		return options.signal?.aborted ? { status: "retryable" } : usageFailure(error);
+	}
+	if (!response.ok) {
+		return response.status === 429 || response.status >= 500 ? { status: "retryable" } : { status: "failed" };
+	}
+	let data: { usage?: unknown };
+	try {
+		data = (await response.json()) as { usage?: unknown };
+	} catch (error) {
+		return usageFailure(error);
+	}
+	if (!Array.isArray(data.usage)) return { status: "failed" };
+
+	const entries = data.usage.flatMap((entry) => {
+		if (!Value.Check(BaseUsageRow, entry)) return [];
+		const base: BaseUsageRow = Value.Decode(BaseUsageRow, entry);
+		if (!isIsoDate(base.date) || !Number.isFinite(base.total_cost)) return [];
+		if (!options.groupByModel) return [{ date: base.date, totalCostMicrodollars: base.total_cost }];
+		const row: GroupedUsageRow = Value.Decode(GroupedUsageRow, entry);
+		return [
+			{
+				date: base.date,
+				totalCostMicrodollars: base.total_cost,
+				model: Value.Check(UsageString, row.model) ? row.model : "Unknown model",
+				totalInputTokens: Value.Check(UsageNumber, row.total_input_tokens) ? row.total_input_tokens : 0,
+				totalOutputTokens: Value.Check(UsageNumber, row.total_output_tokens) ? row.total_output_tokens : 0,
+				totalCacheWriteTokens: Value.Check(UsageNumber, row.total_cache_write_tokens)
+					? row.total_cache_write_tokens
+					: 0,
+				totalCacheHitTokens: Value.Check(UsageNumber, row.total_cache_hit_tokens) ? row.total_cache_hit_tokens : 0,
+			},
+		];
+	});
+	return { status: "ok", entries };
+}
+
 export async function fetchKiloUsageEntries(
 	access: KiloAccess,
 	period: KiloUsageFetchPeriod,
 	options: KiloUsageRequestOptions = {},
 ): Promise<KiloUsageEntry[] | null> {
-	try {
-		// An API key keeps the organization view it always had. A UTS device-grant credential is
-		// personal (UTS binds an organization only at browser authorization), so its reads stay
-		// personal and the UI says so.
-		const organizationView = access.kind === "api-key" ? access.organizationId : undefined;
-		const query = new URLSearchParams({ period, viewType: organizationView ?? "personal" });
-		if (options.groupByModel) query.set("groupByModel", "true");
-		const timeout = AbortSignal.timeout(USAGE_FETCH_TIMEOUT_MS);
-		const signal = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
-		const response = await fetch(`${KILO_PROFILE_ENDPOINT}/usage?${query}`, {
-			headers: withOrganizationHeader({ Authorization: `Bearer ${access.apiToken}` }, organizationView),
-			signal,
-		});
-		if (!response.ok) return null;
-
-		const data = (await response.json()) as { usage?: unknown };
-		if (!Array.isArray(data.usage)) return null;
-
-		return data.usage.flatMap((entry) => {
-			if (!Value.Check(BaseUsageRow, entry)) return [];
-			const base: BaseUsageRow = Value.Decode(BaseUsageRow, entry);
-			if (!isIsoDate(base.date) || !Number.isFinite(base.total_cost)) return [];
-			if (!options.groupByModel) return [{ date: base.date, totalCostMicrodollars: base.total_cost }];
-			const row: GroupedUsageRow = Value.Decode(GroupedUsageRow, entry);
-			return [
-				{
-					date: base.date,
-					totalCostMicrodollars: base.total_cost,
-					model: Value.Check(UsageString, row.model) ? row.model : "Unknown model",
-					totalInputTokens: Value.Check(UsageNumber, row.total_input_tokens) ? row.total_input_tokens : 0,
-					totalOutputTokens: Value.Check(UsageNumber, row.total_output_tokens) ? row.total_output_tokens : 0,
-					totalCacheWriteTokens: Value.Check(UsageNumber, row.total_cache_write_tokens)
-						? row.total_cache_write_tokens
-						: 0,
-					totalCacheHitTokens: Value.Check(UsageNumber, row.total_cache_hit_tokens)
-						? row.total_cache_hit_tokens
-						: 0,
-				},
-			];
-		});
-	} catch {
-		return null;
-	}
+	const result = await fetchKiloUsageEntriesResult(access, period, options);
+	return result.status === "ok" ? result.entries : null;
 }
 
 export async function fetchKiloBalance(

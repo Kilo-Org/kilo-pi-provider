@@ -4,6 +4,7 @@ import {
 	fetchKiloModelCatalog,
 	fetchKiloProfile,
 	fetchKiloUsageEntries,
+	fetchKiloUsageEntriesResult,
 	KILO_API_BASE,
 	KILO_GATEWAY_BASE,
 	KILO_ORG_HEADER,
@@ -297,6 +298,77 @@ describe("fetchKiloUsageEntries", () => {
 		await expect(
 			fetchKiloUsageEntries({ apiToken: "access-token", gatewayToken: "access-token", kind: "uts" }, "week"),
 		).resolves.toBeNull();
+	});
+});
+
+describe("fetchKiloUsageEntriesResult", () => {
+	test("reports a 503 as retryable", async () => {
+		vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 503 })));
+
+		await expect(
+			fetchKiloUsageEntriesResult({ apiToken: "access-token", gatewayToken: "access-token", kind: "uts" }, "week"),
+		).resolves.toEqual({ status: "retryable" });
+	});
+
+	test("reports a 429 as retryable", async () => {
+		vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 429 })));
+
+		await expect(
+			fetchKiloUsageEntriesResult({ apiToken: "access-token", gatewayToken: "access-token", kind: "uts" }, "week"),
+		).resolves.toEqual({ status: "retryable" });
+	});
+
+	test("reports a 401 as failed", async () => {
+		vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 401 })));
+
+		await expect(
+			fetchKiloUsageEntriesResult({ apiToken: "access-token", gatewayToken: "access-token", kind: "uts" }, "week"),
+		).resolves.toEqual({ status: "failed" });
+	});
+
+	test("reports a malformed payload as failed", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({}), { status: 200 })),
+		);
+
+		await expect(
+			fetchKiloUsageEntriesResult({ apiToken: "access-token", gatewayToken: "access-token", kind: "uts" }, "week"),
+		).resolves.toEqual({ status: "failed" });
+	});
+
+	test("reports a timed-out body as retryable", async () => {
+		const timeout = Object.assign(new Error("timed out"), { name: "TimeoutError" });
+		const response = {
+			ok: true,
+			status: 200,
+			json: async () => {
+				throw timeout;
+			},
+		} as unknown as Response;
+		vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(response));
+
+		await expect(
+			fetchKiloUsageEntriesResult({ apiToken: "access-token", gatewayToken: "access-token", kind: "uts" }, "week"),
+		).resolves.toEqual({ status: "retryable" });
+	});
+
+	test("returns entries on success", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi
+				.fn<typeof fetch>()
+				.mockResolvedValue(
+					new Response(JSON.stringify({ usage: [{ date: "2026-08-22", total_cost: 1 }] }), { status: 200 }),
+				),
+		);
+
+		await expect(
+			fetchKiloUsageEntriesResult({ apiToken: "access-token", gatewayToken: "access-token", kind: "uts" }, "week"),
+		).resolves.toEqual({
+			status: "ok",
+			entries: [{ date: "2026-08-22", totalCostMicrodollars: 1 }],
+		});
 	});
 });
 

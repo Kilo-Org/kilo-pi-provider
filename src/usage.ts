@@ -63,10 +63,10 @@ export function sumUsageForPeriod(entries: KiloUsageEntry[], period: KiloUsageDi
 		.reduce((total, entry) => total + entry.totalCostMicrodollars, 0);
 }
 
-function formatUsage(microdollars: number, period: KiloUsageDisplayPeriod): string {
+function formatUsage(microdollars: number, period: KiloUsageDisplayPeriod, personal = false): string {
 	const label =
 		period === "day" ? "today" : period === "week" ? "this week" : period === "month" ? "this month" : "this year";
-	return `💸 $${(microdollars / 1_000_000).toFixed(2)} ${label}`;
+	return `💸 $${(microdollars / 1_000_000).toFixed(2)} ${label}${personal ? " personal" : ""}`;
 }
 
 function getUsageStatusKey(period: KiloUsageDisplayPeriod): string {
@@ -84,9 +84,10 @@ export function createUsageRefresher(options: UsageRefresherOptions) {
 			const entries = await options.fetchUsageEntries(request.access, getUsageFetchPeriod(request.periods));
 			if (!entries || request.revision !== revision) return;
 
+			const personal = request.access.kind === "uts" && Boolean(request.access.organizationId);
 			for (const period of request.periods) {
 				const spend = sumUsageForPeriod(entries, period, now());
-				request.presentation.setStatus(getUsageStatusKey(period), formatUsage(spend, period));
+				request.presentation.setStatus(getUsageStatusKey(period), formatUsage(spend, period, personal));
 			}
 		} catch {
 			// Usage is a background status; never let it reject a Pi lifecycle handler.

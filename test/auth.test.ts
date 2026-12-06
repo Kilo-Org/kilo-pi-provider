@@ -1,5 +1,6 @@
+import { spawnSync } from "node:child_process";
 import { createPublicKey, verify } from "node:crypto";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@earendil-works/pi-ai";
@@ -27,6 +28,7 @@ import {
 	reconcileKiloGrants,
 	refreshKiloToken,
 	selectKiloOrganization,
+	watchKiloCredentials,
 } from "../src/auth.ts";
 
 const UTS_ISSUER = "https://uts.kiloapps.io";
@@ -768,6 +770,27 @@ describe("loginKilo", () => {
 		await rejection;
 	});
 
+	test("revokes a delivered refresh token when the token envelope is malformed", async () => {
+		vi.useFakeTimers();
+		const directory = withAuthFile(JSON.stringify({}));
+		const malformed = { refresh_token: refresh, refresh_token_expires_in: 100, access_token: "x" };
+		const fetchMock = fetchSequence([
+			deviceResponse(),
+			new Response(JSON.stringify(malformed), { status: 200 }),
+			new Response(null, { status: 200 }),
+		]);
+
+		const promise = loginKilo(loginCallbacks());
+		const rejection = expect(promise).rejects.toThrow("Kilo returned an invalid sign-in response. Please try again.");
+		await vi.advanceTimersByTimeAsync(5000);
+		await rejection;
+
+		const revokeCall = fetchMock.mock.calls.find(([url]) => url === `${UTS_ISSUER}/revoke`);
+		expect(revokeCall).toBeDefined();
+		expect(formBody(revokeCall?.[1]).get("token")).toBe(refresh);
+		await vi.waitFor(() => expect(readState(directory).revoke).toEqual([]));
+	});
+
 	test("rejects a response that omits one audience", async () => {
 		vi.useFakeTimers();
 		withAuthFile(JSON.stringify({}));
@@ -964,6 +987,23 @@ describe("getKiloAccessState", () => {
 		withAuthFile("{");
 
 		await expect(getKiloAccessState()).resolves.toEqual({ status: "unavailable" });
+	});
+
+	test("does not serve fallback tokens after a concurrent logout", async () => {
+		vi.useFakeTimers();
+		const directory = withStoredCredential({ expires: Date.now() + 30_000 });
+		vi.spyOn(console, "warn").mockImplementation(() => undefined);
+		vi.stubGlobal(
+			"fetch",
+			vi.fn<typeof fetch>().mockImplementation(async () => {
+				writeFileSync(join(directory, "auth.json"), "{}");
+				return oauthError("temporarily_unavailable", 503);
+			}),
+		);
+
+		const promise = getKiloAccessState();
+		await vi.advanceTimersByTimeAsync(3000);
+		await expect(promise).resolves.toEqual({ status: "signed-out" });
 	});
 
 	test("does not publish tokens when another Pi removed the credential during the refresh", async () => {
@@ -1195,6 +1235,78 @@ describe("reconcileKiloGrants", () => {
 		expect(readState(directory).pending).toEqual([]);
 		expect(readState(directory).revoke).toEqual([]);
 		expect(loginFetch).toHaveBeenCalledTimes(3);
+	});
+});
+
+describe("grant journal lock", () => {
+	test("reclaims a stale lock left by a dead process", async () => {
+		const directory = withStoredCredential();
+		const child = spawnSync(process.execPath, ["-e", "0"]);
+		const deadPid = child.pid ?? 999_999;
+		const lockPath = `${join(directory, "kilo-uts-grants.json")}.lock`;
+		writeFileSync(lockPath, JSON.stringify({ pid: deadPid, token: "dead" }));
+		const old = Date.now() / 1000 - 120;
+		utimesSync(lockPath, old, old);
+		vi.stubGlobal("fetch", vi.fn<typeof fetch>());
+
+		await reconcileKiloGrants({ force: true });
+
+		expect(existsSync(lockPath)).toBe(false);
+		expect(readState(directory).active).toEqual(primary);
+	});
+
+	test("never steals a live process's lock", async () => {
+		const directory = withStoredCredential();
+		const lockPath = `${join(directory, "kilo-uts-grants.json")}.lock`;
+		const held = JSON.stringify({ pid: process.pid, token: "held" });
+		writeFileSync(lockPath, held);
+		const old = Date.now() / 1000 - 120;
+		utimesSync(lockPath, old, old);
+		vi.stubGlobal("fetch", vi.fn<typeof fetch>());
+
+		await reconcileKiloGrants({ force: true });
+
+		expect(readFileSync(lockPath, "utf8")).toBe(held);
+		rmSync(lockPath, { force: true });
+	});
+
+	test("queues the displaced active grant when a pending grant commits", async () => {
+		const directory = withAuthFile(JSON.stringify({ kilo: storedCredential({ refresh: replacement.refresh }) }));
+		writeState(directory, {
+			version: 1,
+			pending: [{ ...replacement, since: Date.now() }],
+			active: primary,
+			revoke: [],
+		});
+		const fetchMock = fetchSequence([new Response(null, { status: 200 })]);
+
+		await reconcileKiloGrants({ force: true });
+
+		expect(formBody(fetchMock.mock.calls[0]?.[1]).get("token")).toBe(primary.refresh);
+		const state = readState(directory);
+		expect(state.active).toEqual(replacement);
+		expect(state.revoke).toEqual([]);
+	});
+});
+
+describe("watchKiloCredentials", () => {
+	test("reports an auth.json change and stops on dispose", async () => {
+		const directory = mkdtempSync(join(tmpdir(), "kilo-auth-test-"));
+		temporaryDirectories.push(directory);
+		vi.stubEnv("PI_CODING_AGENT_DIR", directory);
+		const onChange = vi.fn();
+		const stop = watchKiloCredentials(onChange);
+		try {
+			writeFileSync(join(directory, "auth.json"), "{}");
+			await vi.waitFor(() => expect(onChange).toHaveBeenCalled(), { timeout: 3000, interval: 50 });
+			stop();
+			const calls = onChange.mock.calls.length;
+			writeFileSync(join(directory, "auth.json"), JSON.stringify({ kilo: { type: "api_key" } }));
+			await new Promise((resolve) => setTimeout(resolve, 400));
+			expect(onChange.mock.calls.length).toBe(calls);
+		} finally {
+			stop();
+		}
 	});
 });
 

@@ -116,6 +116,20 @@ describe("createUsageRefresher", () => {
 		expect(setStatus).not.toHaveBeenCalled();
 	});
 
+	test("labels personal usage for a UTS credential with an organization", async () => {
+		const fetchUsageEntries = vi.fn().mockResolvedValue([{ date: "2026-08-22", totalCostMicrodollars: 4_000_000 }]);
+		const setStatus = vi.fn();
+		const refresher = createUsageRefresher({ fetchUsageEntries, now: () => today });
+
+		refresher.refresh(
+			{ apiToken: "access-token", gatewayToken: "access-token", organizationId: "organization-id", kind: "uts" },
+			["day"],
+			{ setStatus },
+		);
+
+		await vi.waitFor(() => expect(setStatus).toHaveBeenCalledWith("kilo-usage-day", "💸 $4.00 today personal"));
+	});
+
 	test("coalesces active refreshes and applies only the most recent result", async () => {
 		const first = deferred<KiloUsageEntry[] | null>();
 		const second = deferred<KiloUsageEntry[] | null>();

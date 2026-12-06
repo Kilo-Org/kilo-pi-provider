@@ -1,6 +1,7 @@
 import type { Component } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
+import type { KiloUsageResult } from "../src/api.ts";
 import { createUsageCommandHandler } from "../src/index.ts";
 
 interface UsageCommandFixtureContext {
@@ -123,8 +124,42 @@ describe("/kilo-usage command", () => {
 						access: { apiToken: "access-token", gatewayToken: "access-token", kind: "uts" as const },
 					};
 		};
-		const fetchUsageEntries = async () => [{ date: "2026-08-22", totalCostMicrodollars: 1 }];
+		const fetchUsageEntries = async () => ({
+			status: "ok" as const,
+			entries: [{ date: "2026-08-22", totalCostMicrodollars: 1 }],
+		});
 		const handler = createUsageCommandHandler({ getAccess, fetchUsageEntries });
+
+		const running = handler({ hasUI: true, mode: "tui", ui: harness.ui });
+		await vi.waitFor(() =>
+			expect(harness.mounted()?.render(80).join("\n")).toContain("Kilo is temporarily unavailable."),
+		);
+		expect(harness.mounted()?.render(80).join("\n")).toContain("R retry");
+		harness.mounted()?.handleInput("r");
+		await vi.waitFor(() => expect(harness.mounted()?.render(80).join("\n")).toContain("Today"));
+		harness.mounted()?.handleInput("\x1b");
+		await running;
+	});
+
+	test("offers a retry when the usage read is temporarily unavailable", async () => {
+		const harness = createCustomUiHarness();
+		let attempt = 0;
+		const fetchUsageEntries = async () => {
+			attempt += 1;
+			return attempt === 1
+				? ({ status: "retryable" } as const)
+				: {
+						status: "ok" as const,
+						entries: [{ date: "2026-08-22", totalCostMicrodollars: 1 }],
+					};
+		};
+		const handler = createUsageCommandHandler({
+			getAccess: async () => ({
+				status: "ok",
+				access: { apiToken: "access-token", gatewayToken: "access-token", kind: "uts" },
+			}),
+			fetchUsageEntries,
+		});
 
 		const running = handler({ hasUI: true, mode: "tui", ui: harness.ui });
 		await vi.waitFor(() =>
@@ -139,10 +174,10 @@ describe("/kilo-usage command", () => {
 
 	test("renders loaded usage while the overlay stays open until Escape", async () => {
 		const harness = createCustomUiHarness();
-		let resolveFetch: (entries: { date: string; totalCostMicrodollars: number }[]) => void = () => {};
+		let resolveFetch: (result: KiloUsageResult) => void = () => {};
 		const fetchUsageEntries = vi.fn(
 			() =>
-				new Promise<{ date: string; totalCostMicrodollars: number }[]>((resolve) => {
+				new Promise<KiloUsageResult>((resolve) => {
 					resolveFetch = resolve;
 				}),
 		);
@@ -160,7 +195,7 @@ describe("/kilo-usage command", () => {
 		await vi.waitFor(() => expect(harness.mounted()).toBeDefined());
 		await vi.waitFor(() => expect(fetchUsageEntries).toHaveBeenCalledTimes(1));
 		expect(harness.mounted()?.render(80).join("\n")).toMatch(/loading/i);
-		resolveFetch([{ date: "2026-08-22", totalCostMicrodollars: 1 }]);
+		resolveFetch({ status: "ok", entries: [{ date: "2026-08-22", totalCostMicrodollars: 1 }] });
 		await vi.waitFor(() => expect(harness.requestRender).toHaveBeenCalled());
 		expect(harness.mounted()?.render(80).join("\n")).toMatch(/Today/);
 		expect(settled).toBe(false);
@@ -205,7 +240,7 @@ describe("/kilo-usage command", () => {
 				options: { groupByModel: boolean; signal: AbortSignal },
 			) => {
 				requestSignal = options.signal;
-				return [];
+				return { status: "ok" as const, entries: [] };
 			},
 		);
 		const handler = createUsageCommandHandler({
@@ -252,7 +287,7 @@ describe("/kilo-usage command", () => {
 				status: "ok",
 				access: { apiToken: "access-token", gatewayToken: "access-token", kind: "uts" },
 			}),
-			fetchUsageEntries: async () => null,
+			fetchUsageEntries: async () => ({ status: "failed" }),
 		});
 		const running = handler({ hasUI: true, mode: "tui", ui: harness.ui });
 		await vi.waitFor(() => expect(harness.mounted()?.render(80).join("\n")).toContain("Unable to load usage."));
@@ -268,9 +303,7 @@ describe("/kilo-usage command", () => {
 				status: "ok",
 				access: { apiToken: "access-token", gatewayToken: "access-token", kind: "uts" },
 			}),
-			fetchUsageEntries: async () => {
-				throw new Error("offline");
-			},
+			fetchUsageEntries: async () => ({ status: "failed" }),
 		});
 		const running = handler({ hasUI: true, mode: "tui", ui: harness.ui });
 		await vi.waitFor(() => expect(harness.mounted()).toBeDefined());

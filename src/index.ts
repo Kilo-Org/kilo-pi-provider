@@ -20,10 +20,12 @@ import {
 	fetchKiloBalance,
 	fetchKiloModelCatalog,
 	fetchKiloUsageEntries,
+	fetchKiloUsageEntriesResult,
 	KILO_GATEWAY_BASE,
 	type KiloAccess,
 	type KiloModelCatalogRequest,
 	type KiloUsageEntry,
+	type KiloUsageResult,
 	withOrganizationHeader,
 } from "./api.ts";
 import {
@@ -36,6 +38,7 @@ import {
 	loginKilo,
 	reconcileKiloGrants,
 	refreshKiloToken,
+	watchKiloCredentials,
 } from "./auth.ts";
 import { loadKiloPreferences } from "./config.ts";
 import { installCustomFooter } from "./footer.ts";
@@ -120,7 +123,7 @@ export interface UsageCommandOptions {
 		access: KiloAccess,
 		period: "year",
 		options: { groupByModel: true; signal: AbortSignal },
-	): Promise<KiloUsageEntry[] | null>;
+	): Promise<KiloUsageResult>;
 }
 
 export function createUsageCommandHandler(options: UsageCommandOptions) {
@@ -163,15 +166,18 @@ export function createUsageCommandHandler(options: UsageCommandOptions) {
 			}
 			scope = state.access.kind === "uts" && state.access.organizationId ? "Personal usage" : undefined;
 			popup?.setScope(scope);
-			const entries = await (options.fetchUsageEntries ?? fetchKiloUsageEntries)(state.access, "year", {
+			const result = await (options.fetchUsageEntries ?? fetchKiloUsageEntriesResult)(state.access, "year", {
 				groupByModel: true,
 				signal: controller.signal,
-			}).catch(() => null);
+			}).catch((): KiloUsageResult => ({ status: "retryable" }));
 			if (controller.signal.aborted) return;
-			if (entries === null) {
+			if (result.status === "failed") {
 				loadError = "Unable to load usage.";
+			} else if (result.status === "retryable") {
+				loadError = "Kilo is temporarily unavailable.";
+				retryable = true;
 			} else {
-				loadedEntries = entries;
+				loadedEntries = result.entries;
 			}
 			publish();
 		};
@@ -199,6 +205,10 @@ export function createUsageCommandHandler(options: UsageCommandOptions) {
 }
 
 export default async function (pi: KiloExtensionApi) {
+	// A sign-out in an idle window changes auth.json without a lifecycle event to notice it.
+	const stopWatchingCredentials = watchKiloCredentials(() => {
+		void reconcileKiloGrants({ force: true });
+	});
 	const startupAccess = await getKiloAccess();
 	let preferences = loadKiloPreferences({ cwd: process.cwd(), projectTrusted: false });
 
@@ -339,6 +349,7 @@ export default async function (pi: KiloExtensionApi) {
 
 	// Pi never tells extensions about a sign-out; reconcile here so a removed credential is revoked.
 	pi.on("session_shutdown", async (_event, ctx) => {
+		stopWatchingCredentials();
 		themeStatuses.dispose(ctx);
 		await reconcileKiloGrants({ force: true, local: true });
 	});

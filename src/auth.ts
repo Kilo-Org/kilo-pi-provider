@@ -9,6 +9,7 @@ import {
 	renameSync,
 	rmSync,
 	statSync,
+	watch,
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -160,10 +161,18 @@ class KiloAuthError extends Error {
 	readonly code: string | undefined;
 	readonly retryAfterMs: number;
 	readonly retryable: boolean;
+	/** A refresh token the issuer delivered even though the rest of the response was unusable. */
+	readonly refreshToken: string | undefined;
 
 	constructor(
 		message: string,
-		details: { status?: number; code?: string; retryAfterMs?: number; retryable?: boolean } = {},
+		details: {
+			status?: number;
+			code?: string;
+			retryAfterMs?: number;
+			retryable?: boolean;
+			refreshToken?: string;
+		} = {},
 	) {
 		super(message);
 		this.name = "KiloAuthError";
@@ -171,6 +180,7 @@ class KiloAuthError extends Error {
 		this.code = details.code;
 		this.retryAfterMs = details.retryAfterMs ?? 0;
 		this.retryable = details.retryable === true;
+		this.refreshToken = details.refreshToken;
 	}
 }
 
@@ -202,6 +212,52 @@ export function getAgentDir(): string {
 	if (configured === "~") return homedir();
 	if (configured.startsWith("~/")) return join(homedir(), configured.slice(2));
 	return configured;
+}
+
+/**
+ * Calls `onChange` when Pi's auth.json changes, so a sign-out in an idle window still reaches
+ * UTS. The watcher and its debounce timer never keep the process alive; the returned function
+ * stops both.
+ */
+export function watchKiloCredentials(onChange: () => void): () => void {
+	let watcher: ReturnType<typeof watch> | undefined;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const schedule = (): void => {
+		if (timer !== undefined) return;
+		timer = setTimeout(() => {
+			timer = undefined;
+			onChange();
+		}, 200);
+		timer.unref?.();
+	};
+	try {
+		watcher = watch(getAgentDir(), { persistent: false }, (_event, filename) => {
+			const name = filename === null ? null : String(filename);
+			if (name === null || name === "auth.json") schedule();
+		});
+		// A removed agent directory closes the watcher; its error must not reach the host.
+		watcher.on("error", () => {
+			try {
+				watcher?.close();
+			} catch {
+				// Already closed.
+			}
+		});
+		watcher.unref?.();
+	} catch (error) {
+		console.warn("[kilo] Failed to watch Kilo sign-ins:", error instanceof Error ? error.message : error);
+	}
+	return () => {
+		if (timer !== undefined) {
+			clearTimeout(timer);
+			timer = undefined;
+		}
+		try {
+			watcher?.close();
+		} catch {
+			// The watcher was already closed with the process.
+		}
+	};
 }
 
 function parseCredential(value: unknown): KiloCredentialFields | undefined {
@@ -292,33 +348,90 @@ function writeGrantState(state: GrantState): void {
 	}
 }
 
+interface GrantLockOwner {
+	pid: number;
+	token: string;
+}
+
+function readLockOwner(path: string): GrantLockOwner | undefined {
+	try {
+		const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+		if (typeof parsed !== "object" || parsed === null) return undefined;
+		if (!("pid" in parsed) || !("token" in parsed)) return undefined;
+		const { pid, token } = parsed;
+		return typeof pid === "number" && typeof token === "string" ? { pid, token } : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** EPERM means the process exists but belongs to another user; only ESRCH proves it is gone. */
+function processAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return !errorCode(error, "ESRCH");
+	}
+}
+
+function releaseGrantLock(path: string, token: string): void {
+	try {
+		if (readLockOwner(path)?.token === token) rmSync(path, { force: true });
+	} catch {
+		// A reclaimer that proved this lock stale owns the decision; leave its file alone.
+	}
+}
+
+function reclaimStaleGrantLock(path: string): void {
+	let mtime: number;
+	try {
+		mtime = statSync(path).mtimeMs;
+	} catch {
+		return;
+	}
+	if (Date.now() - mtime <= GRANT_LOCK_STALE_MS) return;
+	const owner = readLockOwner(path);
+	// A live owner is never stolen, even when it is slow; only a dead pid or an unreadable
+	// owner (a process that died between open and write) is reclaimable.
+	if (owner !== undefined && processAlive(owner.pid)) return;
+	const reclaimed = `${path}.stale.${process.pid}.${randomUUID()}`;
+	try {
+		renameSync(path, reclaimed);
+	} catch {
+		return;
+	}
+	const moved = readLockOwner(reclaimed);
+	if (owner !== undefined && moved?.token !== owner.token) {
+		// A fresh lock replaced the stale one between the read and the rename. Restore it unless
+		// a third process already acquired the path.
+		try {
+			renameSync(reclaimed, path);
+		} catch {
+			rmSync(reclaimed, { force: true });
+		}
+		return;
+	}
+	rmSync(reclaimed, { force: true });
+}
+
 async function acquireGrantLock(): Promise<() => void> {
 	const path = `${grantStatePath()}.lock`;
 	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 	const deadline = Date.now() + GRANT_LOCK_TIMEOUT_MS;
 	for (;;) {
+		const token = randomUUID();
 		try {
-			closeSync(openSync(path, "wx", 0o600));
-			return () => {
-				try {
-					rmSync(path, { force: true });
-				} catch {
-					// A stale lock is removed by its next holder.
-				}
-			};
+			const fd = openSync(path, "wx", 0o600);
+			try {
+				writeFileSync(fd, JSON.stringify({ pid: process.pid, token } satisfies GrantLockOwner));
+			} finally {
+				closeSync(fd);
+			}
+			return () => releaseGrantLock(path, token);
 		} catch (error) {
 			if (!errorCode(error, "EEXIST")) throw error;
-			try {
-				if (Date.now() - statSync(path).mtimeMs > GRANT_LOCK_STALE_MS) {
-					// Rename first: only the process that moves this inode can delete it, so a lock
-					// another process acquired between the stat and here is not removed by name.
-					const reclaimed = `${path}.stale.${process.pid}.${randomUUID()}`;
-					renameSync(path, reclaimed);
-					rmSync(reclaimed, { force: true });
-				}
-			} catch {
-				// The holder released the lock or another process reclaimed it.
-			}
+			reclaimStaleGrantLock(path);
 			if (Date.now() >= deadline) throw new KiloAuthError("Kilo sign-in is busy. Please try again.");
 			await abortableSleep(GRANT_LOCK_RETRY_MS);
 		}
@@ -491,11 +604,22 @@ async function requestTokens(body: URLSearchParams, key: string, signal?: AbortS
 		}
 		throw invalidResponse();
 	}
+	const deliveredRefresh = refreshTokenOf(payload);
 	try {
 		return Value.Decode(TokenResponse, payload);
 	} catch {
-		throw invalidResponse();
+		// The grant may be live even when the token envelope is not: let the caller revoke it.
+		throw new KiloAuthError("Kilo returned an invalid sign-in response. Please try again.", {
+			...(deliveredRefresh === undefined ? {} : { refreshToken: deliveredRefresh }),
+		});
 	}
+}
+
+/** A delivered refresh token the whole response schema cannot vouch for. */
+function refreshTokenOf(payload: unknown): string | undefined {
+	if (typeof payload !== "object" || payload === null || !("refresh_token" in payload)) return undefined;
+	const value = payload.refresh_token;
+	return typeof value === "string" && Value.Check(RefreshToken, value) ? value : undefined;
 }
 
 function decodeClaims(token: string): AccessTokenClaims {
@@ -601,10 +725,11 @@ async function recordNewGrant(refresh: string): Promise<void> {
 	const grantId = refreshGrantId(refresh);
 	if (grantId === undefined) throw invalidResponse();
 	locallyIssuedGrantIds.add(grantId);
-	const previous = readStoredKiloCredentials();
-	const previousGrantId = previous ? refreshGrantId(previous.refresh) : undefined;
 	try {
 		await updateGrantState((state) => {
+			// Under the lock, so the queued predecessor is the credential Pi holds right now.
+			const previous = readStoredKiloCredentials();
+			const previousGrantId = previous ? refreshGrantId(previous.refresh) : undefined;
 			const pending = state.pending.filter((entry) => entry.grantId !== grantId);
 			pending.push({ grantId, refresh, since: Date.now() });
 			const revoke = [...state.revoke];
@@ -691,15 +816,16 @@ export function reconcileKiloGrants(options: { force?: boolean; local?: boolean 
 }
 
 async function reconcileOnce(options: { local?: boolean }): Promise<void> {
-	const storedState = readStoredKiloState();
-	// A read or parse failure (a mid-write truncation) proves nothing about the stored grant.
-	if (storedState.status === "unreadable") return;
-	const stored = storedState.status === "present" ? storedState.credential : undefined;
-	const storedGrantId = stored ? refreshGrantId(stored.refresh) : undefined;
-	const storedGrant = stored && storedGrantId ? { grantId: storedGrantId, refresh: stored.refresh } : undefined;
-	const now = Date.now();
 	let candidates: GrantRecord[] = [];
 	await updateGrantState((state) => {
+		// Read Pi's file under the journal lock: a snapshot taken while waiting could predate
+		// a credential another Pi just committed.
+		const storedState = readStoredKiloState();
+		if (storedState.status === "unreadable") return { next: state, changed: false };
+		const stored = storedState.status === "present" ? storedState.credential : undefined;
+		const storedGrantId = stored ? refreshGrantId(stored.refresh) : undefined;
+		const storedGrant = stored && storedGrantId ? { grantId: storedGrantId, refresh: stored.refresh } : undefined;
+		const now = Date.now();
 		let changed = false;
 		const pending: PendingGrant[] = [];
 		const revoke = [...state.revoke];
@@ -710,6 +836,8 @@ async function reconcileOnce(options: { local?: boolean }): Promise<void> {
 				now - entry.since > GRANT_PENDING_GRACE_MS ||
 				(local && (options.local === true || now - entry.since > LOCAL_PENDING_GRACE_MS));
 			if (storedGrant && entry.grantId === storedGrant.grantId) {
+				// The pending grant commits: the grant it displaced is now revocable.
+				if (active !== undefined && active.grantId !== entry.grantId) revoke.push(active);
 				active = { grantId: entry.grantId, refresh: entry.refresh };
 				changed = true;
 			} else if (abandoned) {
@@ -820,6 +948,9 @@ async function pollDeviceAuthorization(
 		} catch (error) {
 			if (!(error instanceof KiloAuthError)) throw error;
 			if (callbacks.signal?.aborted) throw new Error("Login cancelled");
+			if (error.refreshToken !== undefined) {
+				await discardGrant(error.refreshToken);
+			}
 			if (error.code === "authorization_pending") {
 				backoff = interval;
 				delay = interval;
@@ -1008,6 +1139,11 @@ export async function getKiloAccessState(signal?: AbortSignal): Promise<KiloAcce
 		if (signal?.aborted) return { status: "unavailable" };
 		console.warn("[kilo] Failed to refresh Kilo sign-in:", refreshFailureMessage(error));
 		if (isTerminalRefreshFailure(error)) return { status: "signed-out" };
+		// A transient failure may hide a concurrent logout or account switch: recheck now.
+		const latest = readStoredKiloState();
+		if (latest.status !== "present" || latest.credential?.refresh !== credentials.refresh) {
+			return latest.status === "unreadable" ? { status: "unavailable" } : { status: "signed-out" };
+		}
 		if (credentials.expires <= Date.now()) return { status: "unavailable" };
 		return {
 			status: "ok",
