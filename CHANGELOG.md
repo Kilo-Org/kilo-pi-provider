@@ -6,6 +6,17 @@ Release versions use calendar versioning: `YYYY.MM.PATCH`. `PATCH` starts at `0`
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Sign in again with `/login kilo` after upgrading: a token stored by an earlier version is not reused.
+
+### Changed
+
+- Sign in through Kilo's UTS OAuth service as the dedicated `kilo-pi` first-party client, with DPoP-bound refresh grants and ten-minute access tokens minted separately for the Kilo API and the AI gateway.
+- Read model catalogs, including an organization's, from `https://ai-gateway.kilo.ai/api/v1` with a `kilo-gateway` token, and keep profile reads personal.
+- Open the browser during sign-in and let Escape cancel a stalled usage refresh.
+- Revoke the Kilo sign-in grant after Pi commits its replacement, and after Pi signs out; a failed revocation stays queued until UTS confirms it.
+
 ## [2026.09.3] - 2026-09-29
 
 ### Fixed

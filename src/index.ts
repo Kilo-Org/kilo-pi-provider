@@ -20,18 +20,25 @@ import {
 	fetchKiloBalance,
 	fetchKiloModelCatalog,
 	fetchKiloUsageEntries,
+	fetchKiloUsageEntriesResult,
 	KILO_GATEWAY_BASE,
 	type KiloAccess,
 	type KiloModelCatalogRequest,
 	type KiloUsageEntry,
+	type KiloUsageResult,
 	withOrganizationHeader,
 } from "./api.ts";
 import {
 	getEffectiveOrganizationId,
 	getEnvOrganizationId,
 	getKiloAccess,
+	getKiloAccessState,
+	type KiloAccessState,
+	kiloApiKey,
 	loginKilo,
+	reconcileKiloGrants,
 	refreshKiloToken,
+	watchKiloCredentials,
 } from "./auth.ts";
 import { loadKiloPreferences } from "./config.ts";
 import { installCustomFooter } from "./footer.ts";
@@ -88,7 +95,8 @@ export type KiloExtensionApi = Pick<ExtensionAPI, "getThinkingLevel" | "on" | "r
 
 interface UsagePopupComponent {
 	invalidate(): void;
-	setState(entries: KiloUsageEntry[] | null, error?: string): void;
+	setState(entries: KiloUsageEntry[] | null, error?: string, retryable?: boolean): void;
+	setScope(scope: string | undefined): void;
 	handleInput(data: string): void;
 	render(width: number): string[];
 }
@@ -110,12 +118,12 @@ export interface UsageCommandContext {
 }
 
 export interface UsageCommandOptions {
-	getAccess(): KiloAccess | undefined;
+	getAccess(signal?: AbortSignal): Promise<KiloAccessState>;
 	fetchUsageEntries?(
 		access: KiloAccess,
 		period: "year",
 		options: { groupByModel: true; signal: AbortSignal },
-	): Promise<KiloUsageEntry[] | null>;
+	): Promise<KiloUsageResult>;
 }
 
 export function createUsageCommandHandler(options: UsageCommandOptions) {
@@ -124,55 +132,84 @@ export function createUsageCommandHandler(options: UsageCommandOptions) {
 			ctx.ui.notify("Usage is available only in the interactive TUI.", "warning");
 			return;
 		}
-		const access = options.getAccess();
-		if (!access) {
-			ctx.ui.notify("Sign in to Kilo to view usage.", "warning");
-			return;
-		}
 		const controller = new AbortController();
 		let popup: UsagePopupComponent | undefined;
 		let loadedEntries: KiloUsageEntry[] | null | undefined;
 		let loadError: string | undefined;
+		let retryable = false;
+		let scope: string | undefined;
 		let tui: { requestRender(): void } | undefined;
 		let done: ((result: undefined) => void) | undefined;
 		const close = (): void => {
 			controller.abort();
 			done?.(undefined);
 		};
-		const fetchResult = (options.fetchUsageEntries ?? fetchKiloUsageEntries)(access, "year", {
-			groupByModel: true,
-			signal: controller.signal,
-		})
-			.then((entries) => {
-				if (entries === null) {
-					loadError = "Unable to load usage.";
-					popup?.setState(null, loadError);
-				} else {
-					loadedEntries = entries;
-					popup?.setState(entries);
-				}
-				tui?.requestRender();
-			})
-			.catch(() => {
+		const publish = (): void => {
+			popup?.setState(loadedEntries ?? null, loadError, retryable);
+			tui?.requestRender();
+		};
+		// The popup mounts before the first await, so Escape cancels a stalled token refresh.
+		const load = async (): Promise<void> => {
+			loadError = undefined;
+			retryable = false;
+			loadedEntries = undefined;
+			const state = await options
+				.getAccess(controller.signal)
+				.catch((): KiloAccessState => ({ status: "unavailable" }));
+			if (controller.signal.aborted) return;
+			if (state.status !== "ok") {
+				loadError =
+					state.status === "signed-out" ? "Sign in to Kilo to view usage." : "Kilo is temporarily unavailable.";
+				retryable = state.status === "unavailable";
+				publish();
+				return;
+			}
+			scope = state.access.kind === "uts" && state.access.organizationId ? "Personal usage" : undefined;
+			popup?.setScope(scope);
+			const result = await (options.fetchUsageEntries ?? fetchKiloUsageEntriesResult)(state.access, "year", {
+				groupByModel: true,
+				signal: controller.signal,
+			}).catch((): KiloUsageResult => ({ status: "retryable" }));
+			if (controller.signal.aborted) return;
+			if (result.status === "failed") {
 				loadError = "Unable to load usage.";
-				popup?.setState(null, loadError);
-				tui?.requestRender();
-			});
+			} else if (result.status === "retryable") {
+				loadError = "Kilo is temporarily unavailable.";
+				retryable = true;
+			} else {
+				loadedEntries = result.entries;
+			}
+			publish();
+		};
+		const loading = load();
 		await ctx.ui.custom(
 			(nextTui, theme, _keybindings, nextDone) => {
 				tui = nextTui;
 				done = nextDone;
-				popup = createUsagePopup({ theme, onClose: close, entries: loadedEntries ?? null, error: loadError });
+				popup = createUsagePopup({
+					theme,
+					onClose: close,
+					onRetry: () => {
+						void load();
+					},
+					entries: loadedEntries ?? null,
+					error: loadError,
+					scope,
+				});
 				return popup;
 			},
 			{ overlay: true, overlayOptions: { anchor: "center" } },
 		);
-		await fetchResult;
+		await loading;
 	};
 }
 
 export default async function (pi: KiloExtensionApi) {
-	const startupAccess = getKiloAccess();
+	// A sign-out in an idle window changes auth.json without a lifecycle event to notice it.
+	const stopWatchingCredentials = watchKiloCredentials(() => {
+		void reconcileKiloGrants({ force: true });
+	});
+	const startupAccess = await getKiloAccess();
 	let preferences = loadKiloPreferences({ cwd: process.cwd(), projectTrusted: false });
 
 	const themeStatuses = createThemeStatusPublisher();
@@ -181,7 +218,7 @@ export default async function (pi: KiloExtensionApi) {
 		themeStatuses,
 		usageRefresher: createUsageRefresher({ fetchUsageEntries: fetchKiloUsageEntries }),
 		installFooter: (ctx) => installCustomFooter(pi, ctx, preferences.credits.enabled),
-		fetchBalance: (access) => fetchKiloBalance(access.token, access.organizationId),
+		fetchBalance: (access) => fetchKiloBalance(access),
 	});
 
 	// Fetch models at load time so the provider is immediately usable for
@@ -191,7 +228,7 @@ export default async function (pi: KiloExtensionApi) {
 	try {
 		if (startupAccess) {
 			cachedAllModels = await fetchKiloModels({
-				token: startupAccess.token,
+				token: startupAccess.gatewayToken,
 				organizationId: startupAccess.organizationId,
 			});
 			freeModels = cachedAllModels.length > 0 ? cachedAllModels : [];
@@ -226,7 +263,7 @@ export default async function (pi: KiloExtensionApi) {
 				return cred;
 			},
 			refreshToken: refreshKiloToken,
-			getApiKey: (cred: OAuthCredentials) => cred.access,
+			getApiKey: kiloApiKey,
 			// Called by modelRegistry.refresh() when credentials exist.
 			// After logout, credentials are removed so this won't be called,
 			// leaving only the free models from config.models.
@@ -245,18 +282,19 @@ export default async function (pi: KiloExtensionApi) {
 
 	pi.registerCommand("kilo-usage", {
 		description: "Show Kilo usage",
-		handler: async (_args, ctx) => createUsageCommandHandler({ getAccess: getKiloAccess })(ctx),
+		handler: async (_args, ctx) => createUsageCommandHandler({ getAccess: getKiloAccessState })(ctx),
 	});
 
 	// After session starts, pre-fetch all models if already logged in so
 	// modifyModels has data to work with. Also fetch and display credits.
 	pi.on("session_start", async (_event, ctx) => {
+		void reconcileKiloGrants();
 		themeStatuses.install(ctx);
 		preferences = loadKiloPreferences({
 			cwd: ctx.cwd ?? process.cwd(),
 			projectTrusted: ctx.isProjectTrusted?.() ?? false,
 		});
-		const access = getKiloAccess();
+		const access = await getKiloAccess(ctx.signal);
 		ambientUi.reconcile(ctx, ctx.model?.provider);
 		const sessionStartRevision = ambientUi.currentRevision();
 
@@ -270,7 +308,7 @@ export default async function (pi: KiloExtensionApi) {
 
 		try {
 			cachedAllModels = await fetchKiloModels({
-				token: access.token,
+				token: access.gatewayToken,
 				organizationId: access.organizationId,
 			});
 		} catch (error) {
@@ -297,7 +335,7 @@ export default async function (pi: KiloExtensionApi) {
 	pi.on("model_select", async (event, ctx) => {
 		if (!ambientUi.reconcile(ctx, event.model.provider)) return;
 
-		const access = getKiloAccess();
+		const access = await getKiloAccess(ctx.signal);
 		if (access) await ambientUi.refresh(ctx, access);
 	});
 
@@ -305,12 +343,15 @@ export default async function (pi: KiloExtensionApi) {
 	pi.on("turn_end", async (_event, ctx) => {
 		if (!ambientUi.isVisible(ctx.model?.provider)) return;
 
-		const access = getKiloAccess();
+		const access = await getKiloAccess(ctx.signal);
 		if (access) await ambientUi.refresh(ctx, access);
 	});
 
-	pi.on("session_shutdown", (_event, ctx) => {
+	// Pi never tells extensions about a sign-out; reconcile here so a removed credential is revoked.
+	pi.on("session_shutdown", async (_event, ctx) => {
+		stopWatchingCredentials();
 		themeStatuses.dispose(ctx);
+		await reconcileKiloGrants({ force: true, local: true });
 	});
 
 	// On first use of a Kilo model without login, print ToS notice.
@@ -320,7 +361,7 @@ export default async function (pi: KiloExtensionApi) {
 		if (tosShown) return;
 		if (ctx.model?.provider !== "kilo") return;
 
-		if (getKiloAccess()) {
+		if (await getKiloAccess(ctx.signal)) {
 			tosShown = true;
 			return;
 		}

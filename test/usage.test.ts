@@ -7,7 +7,7 @@ import {
 	sumUsageForDay,
 } from "../src/usage.ts";
 
-const access: KiloAccess = { token: "access-token" };
+const access: KiloAccess = { apiToken: "access-token", gatewayToken: "access-token", kind: "uts" };
 const today = new Date("2026-08-22T12:00:00.000Z");
 
 function deferred<T>() {
@@ -116,6 +116,20 @@ describe("createUsageRefresher", () => {
 		expect(setStatus).not.toHaveBeenCalled();
 	});
 
+	test("labels personal usage for a UTS credential with an organization", async () => {
+		const fetchUsageEntries = vi.fn().mockResolvedValue([{ date: "2026-08-22", totalCostMicrodollars: 4_000_000 }]);
+		const setStatus = vi.fn();
+		const refresher = createUsageRefresher({ fetchUsageEntries, now: () => today });
+
+		refresher.refresh(
+			{ apiToken: "access-token", gatewayToken: "access-token", organizationId: "organization-id", kind: "uts" },
+			["day"],
+			{ setStatus },
+		);
+
+		await vi.waitFor(() => expect(setStatus).toHaveBeenCalledWith("kilo-usage-day", "💸 $4.00 today personal"));
+	});
+
 	test("coalesces active refreshes and applies only the most recent result", async () => {
 		const first = deferred<KiloUsageEntry[] | null>();
 		const second = deferred<KiloUsageEntry[] | null>();
@@ -125,8 +139,8 @@ describe("createUsageRefresher", () => {
 		const presentation = { setStatus };
 
 		refresher.refresh(access, ["day"], presentation);
-		refresher.refresh({ token: "newest-token" }, ["day"], presentation);
-		refresher.refresh({ token: "newest-token" }, ["day"], presentation);
+		refresher.refresh({ apiToken: "newest-token", gatewayToken: "newest-token", kind: "uts" }, ["day"], presentation);
+		refresher.refresh({ apiToken: "newest-token", gatewayToken: "newest-token", kind: "uts" }, ["day"], presentation);
 
 		expect(fetchUsageEntries).toHaveBeenCalledTimes(1);
 		first.resolve([{ date: "2026-08-22", totalCostMicrodollars: 1_000_000 }]);
@@ -137,6 +151,9 @@ describe("createUsageRefresher", () => {
 		await vi.waitFor(() => {
 			expect(setStatus).toHaveBeenCalledWith("kilo-usage-day", "💸 $2.00 today");
 		});
-		expect(fetchUsageEntries).toHaveBeenLastCalledWith({ token: "newest-token" }, "week");
+		expect(fetchUsageEntries).toHaveBeenLastCalledWith(
+			{ apiToken: "newest-token", gatewayToken: "newest-token", kind: "uts" },
+			"week",
+		);
 	});
 });

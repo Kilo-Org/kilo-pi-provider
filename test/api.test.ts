@@ -4,8 +4,11 @@ import {
 	fetchKiloModelCatalog,
 	fetchKiloProfile,
 	fetchKiloUsageEntries,
+	fetchKiloUsageEntriesResult,
 	KILO_API_BASE,
+	KILO_GATEWAY_BASE,
 	KILO_ORG_HEADER,
+	resolveGatewayBase,
 	withOrganizationHeader,
 } from "../src/api.ts";
 
@@ -50,6 +53,25 @@ describe("withOrganizationHeader", () => {
 	});
 });
 
+describe("resolveGatewayBase", () => {
+	test("prefers an explicit gateway URL", () => {
+		expect(
+			resolveGatewayBase({
+				KILO_GATEWAY_URL: "https://gateway.example/api/v1/",
+				KILO_API_URL: "https://app.example",
+			}),
+		).toBe("https://gateway.example/api/v1");
+	});
+
+	test("derives the web rewrite path from KILO_API_URL", () => {
+		expect(resolveGatewayBase({ KILO_API_URL: "http://localhost:3000/" })).toBe("http://localhost:3000/api/gateway");
+	});
+
+	test("defaults to the production gateway", () => {
+		expect(resolveGatewayBase({})).toBe("https://ai-gateway.kilo.ai/api/v1");
+	});
+});
+
 describe("fetchKiloModelCatalog", () => {
 	const catalog = [{ id: "acme/model", name: "Acme Model", context_length: 128_000 }];
 	const catalogResponse = () => new Response(JSON.stringify({ data: catalog }), { status: 200 });
@@ -62,7 +84,7 @@ describe("fetchKiloModelCatalog", () => {
 		await expect(fetchKiloModelCatalog()).resolves.toEqual(catalog);
 
 		expect(timeout).toHaveBeenCalledWith(10_000);
-		expect(fetchMock).toHaveBeenCalledWith(`${KILO_API_BASE}/api/gateway/models`, {
+		expect(fetchMock).toHaveBeenCalledWith(`${KILO_GATEWAY_BASE}/models`, {
 			headers: { "Content-Type": "application/json", "User-Agent": "pi-kilo-provider" },
 			signal: timeout.mock.results[0]?.value,
 		});
@@ -75,7 +97,7 @@ describe("fetchKiloModelCatalog", () => {
 		await fetchKiloModelCatalog({ token: "access-token" });
 
 		expect(fetchMock).toHaveBeenCalledWith(
-			`${KILO_API_BASE}/api/gateway/models`,
+			`${KILO_GATEWAY_BASE}/models`,
 			expect.objectContaining({
 				headers: {
 					Authorization: "Bearer access-token",
@@ -93,7 +115,7 @@ describe("fetchKiloModelCatalog", () => {
 		await fetchKiloModelCatalog({ token: "access-token", organizationId: "team/one" });
 
 		expect(fetchMock).toHaveBeenCalledWith(
-			`${KILO_API_BASE}/api/organizations/team%2Fone/models`,
+			`${KILO_GATEWAY_BASE}/models`,
 			expect.objectContaining({
 				headers: {
 					Authorization: "Bearer access-token",
@@ -195,7 +217,11 @@ describe("fetchKiloUsageEntries", () => {
 		);
 		vi.stubGlobal("fetch", fetchMock);
 
-		await expect(fetchKiloUsageEntries({ token: "access-token" }, "week", { groupByModel: true })).resolves.toEqual([
+		await expect(
+			fetchKiloUsageEntries({ apiToken: "access-token", gatewayToken: "access-token", kind: "uts" }, "week", {
+				groupByModel: true,
+			}),
+		).resolves.toEqual([
 			{
 				date: "2026-08-22",
 				model: "kilo/code",
@@ -212,19 +238,50 @@ describe("fetchKiloUsageEntries", () => {
 		);
 	});
 
-	test("requests organization usage with its view and header", async () => {
+	test("keeps a selected organization out of the personal usage read", async () => {
 		const fetchMock = vi
 			.fn<typeof fetch>()
 			.mockResolvedValue(new Response(JSON.stringify({ usage: [] }), { status: 200 }));
 		vi.stubGlobal("fetch", fetchMock);
 
-		await fetchKiloUsageEntries({ token: "access-token", organizationId: "organization-id" }, "month");
+		await fetchKiloUsageEntries(
+			{
+				apiToken: "access-token",
+				gatewayToken: "access-token",
+				organizationId: "organization-id",
+				kind: "uts",
+			},
+			"month",
+		);
+
+		expect(fetchMock).toHaveBeenCalledWith(
+			`${KILO_API_BASE}/api/profile/usage?period=month&viewType=personal`,
+			expect.objectContaining({ headers: { Authorization: "Bearer access-token" } }),
+		);
+		expect(fetchMock.mock.calls[0]?.[1]?.headers).not.toHaveProperty(KILO_ORG_HEADER);
+	});
+
+	test("keeps the organization view for an API key session", async () => {
+		const fetchMock = vi
+			.fn<typeof fetch>()
+			.mockResolvedValue(new Response(JSON.stringify({ usage: [] }), { status: 200 }));
+		vi.stubGlobal("fetch", fetchMock);
+
+		await fetchKiloUsageEntries(
+			{
+				apiToken: "api-key",
+				gatewayToken: "api-key",
+				organizationId: "organization-id",
+				kind: "api-key",
+			},
+			"month",
+		);
 
 		expect(fetchMock).toHaveBeenCalledWith(
 			`${KILO_API_BASE}/api/profile/usage?period=month&viewType=organization-id`,
 			expect.objectContaining({
 				headers: {
-					Authorization: "Bearer access-token",
+					Authorization: "Bearer api-key",
 					"X-KiloCode-OrganizationId": "organization-id",
 				},
 			}),
@@ -238,7 +295,88 @@ describe("fetchKiloUsageEntries", () => {
 	])("returns null for %s", async (_name, response) => {
 		vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockImplementation(response));
 
-		await expect(fetchKiloUsageEntries({ token: "access-token" }, "week")).resolves.toBeNull();
+		await expect(
+			fetchKiloUsageEntries({ apiToken: "access-token", gatewayToken: "access-token", kind: "uts" }, "week"),
+		).resolves.toBeNull();
+	});
+});
+
+describe("fetchKiloUsageEntriesResult", () => {
+	test("reports a 503 as retryable", async () => {
+		vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 503 })));
+
+		await expect(
+			fetchKiloUsageEntriesResult({ apiToken: "access-token", gatewayToken: "access-token", kind: "uts" }, "week"),
+		).resolves.toEqual({ status: "retryable" });
+	});
+
+	test("reports a 429 as retryable", async () => {
+		vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 429 })));
+
+		await expect(
+			fetchKiloUsageEntriesResult({ apiToken: "access-token", gatewayToken: "access-token", kind: "uts" }, "week"),
+		).resolves.toEqual({ status: "retryable" });
+	});
+
+	test("reports a 401 as failed", async () => {
+		vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 401 })));
+
+		await expect(
+			fetchKiloUsageEntriesResult({ apiToken: "access-token", gatewayToken: "access-token", kind: "uts" }, "week"),
+		).resolves.toEqual({ status: "failed" });
+	});
+
+	test("reports a malformed payload as failed", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({}), { status: 200 })),
+		);
+
+		await expect(
+			fetchKiloUsageEntriesResult({ apiToken: "access-token", gatewayToken: "access-token", kind: "uts" }, "week"),
+		).resolves.toEqual({ status: "failed" });
+	});
+
+	test("reports a timed-out body as retryable", async () => {
+		const timeout = Object.assign(new Error("timed out"), { name: "TimeoutError" });
+		const response = {
+			ok: true,
+			status: 200,
+			json: async () => {
+				throw timeout;
+			},
+		} as unknown as Response;
+		vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(response));
+
+		await expect(
+			fetchKiloUsageEntriesResult({ apiToken: "access-token", gatewayToken: "access-token", kind: "uts" }, "week"),
+		).resolves.toEqual({ status: "retryable" });
+	});
+
+	test("reports a null payload as failed", async () => {
+		vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(new Response("null", { status: 200 })));
+
+		await expect(
+			fetchKiloUsageEntriesResult({ apiToken: "access-token", gatewayToken: "access-token", kind: "uts" }, "week"),
+		).resolves.toEqual({ status: "failed" });
+	});
+
+	test("returns entries on success", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi
+				.fn<typeof fetch>()
+				.mockResolvedValue(
+					new Response(JSON.stringify({ usage: [{ date: "2026-08-22", total_cost: 1 }] }), { status: 200 }),
+				),
+		);
+
+		await expect(
+			fetchKiloUsageEntriesResult({ apiToken: "access-token", gatewayToken: "access-token", kind: "uts" }, "week"),
+		).resolves.toEqual({
+			status: "ok",
+			entries: [{ date: "2026-08-22", totalCostMicrodollars: 1 }],
+		});
 	});
 });
 
@@ -249,7 +387,7 @@ describe("fetchKiloBalance", () => {
 			.mockResolvedValue(new Response(JSON.stringify({ balance: 12.34 }), { status: 200 }));
 		vi.stubGlobal("fetch", fetchMock);
 
-		await fetchKiloBalance("access-token");
+		await fetchKiloBalance({ apiToken: "access-token", kind: "uts" });
 
 		expect(fetchMock).toHaveBeenCalledWith(`${KILO_API_BASE}/api/profile/balance`, {
 			headers: {
@@ -259,35 +397,39 @@ describe("fetchKiloBalance", () => {
 		});
 	});
 
-	test("includes the organization header when supplied", async () => {
+	test("never sends an organization header", async () => {
 		const fetchMock = vi
 			.fn<typeof fetch>()
 			.mockResolvedValue(new Response(JSON.stringify({ balance: 12.34 }), { status: 200 }));
 		vi.stubGlobal("fetch", fetchMock);
 
-		await fetchKiloBalance("access-token", "organization-id");
-
-		expect(fetchMock).toHaveBeenCalledWith(`${KILO_API_BASE}/api/profile/balance`, {
-			headers: {
-				Authorization: "Bearer access-token",
-				"Content-Type": "application/json",
-				"X-KiloCode-OrganizationId": "organization-id",
-			},
-		});
-	});
-
-	test("omits the organization header when absent", async () => {
-		const fetchMock = vi
-			.fn<typeof fetch>()
-			.mockResolvedValue(new Response(JSON.stringify({ balance: 12.34 }), { status: 200 }));
-		vi.stubGlobal("fetch", fetchMock);
-
-		await fetchKiloBalance("access-token");
+		await fetchKiloBalance({ apiToken: "access-token", kind: "uts" });
 
 		expect(fetchMock.mock.calls[0]?.[1]).toEqual({
 			headers: {
 				Authorization: "Bearer access-token",
 				"Content-Type": "application/json",
+			},
+		});
+	});
+
+	test("sends the organization header for an API key session", async () => {
+		const fetchMock = vi
+			.fn<typeof fetch>()
+			.mockResolvedValue(new Response(JSON.stringify({ balance: 12.34 }), { status: 200 }));
+		vi.stubGlobal("fetch", fetchMock);
+
+		await fetchKiloBalance({
+			apiToken: "api-key",
+			organizationId: "organization-id",
+			kind: "api-key",
+		});
+
+		expect(fetchMock.mock.calls[0]?.[1]).toEqual({
+			headers: {
+				Authorization: "Bearer api-key",
+				"Content-Type": "application/json",
+				"X-KiloCode-OrganizationId": "organization-id",
 			},
 		});
 	});
@@ -298,7 +440,7 @@ describe("fetchKiloBalance", () => {
 			vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ balance: 0 }), { status: 200 })),
 		);
 
-		await expect(fetchKiloBalance("access-token")).resolves.toBe(0);
+		await expect(fetchKiloBalance({ apiToken: "access-token", kind: "uts" })).resolves.toBe(0);
 	});
 
 	test("returns the balance on success", async () => {
@@ -307,7 +449,7 @@ describe("fetchKiloBalance", () => {
 			vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ balance: 12.34 }), { status: 200 })),
 		);
 
-		await expect(fetchKiloBalance("access-token")).resolves.toBe(12.34);
+		await expect(fetchKiloBalance({ apiToken: "access-token", kind: "uts" })).resolves.toBe(12.34);
 	});
 
 	test("returns null when the successful response has no balance", async () => {
@@ -316,18 +458,18 @@ describe("fetchKiloBalance", () => {
 			vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({}), { status: 200 })),
 		);
 
-		await expect(fetchKiloBalance("access-token")).resolves.toBeNull();
+		await expect(fetchKiloBalance({ apiToken: "access-token", kind: "uts" })).resolves.toBeNull();
 	});
 
 	test("returns null for a non-OK response", async () => {
 		vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 503 })));
 
-		await expect(fetchKiloBalance("access-token")).resolves.toBeNull();
+		await expect(fetchKiloBalance({ apiToken: "access-token", kind: "uts" })).resolves.toBeNull();
 	});
 
 	test("returns null when fetch rejects", async () => {
 		vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockRejectedValue(new Error("network failure")));
 
-		await expect(fetchKiloBalance("access-token")).resolves.toBeNull();
+		await expect(fetchKiloBalance({ apiToken: "access-token", kind: "uts" })).resolves.toBeNull();
 	});
 });

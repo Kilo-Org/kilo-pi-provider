@@ -35,6 +35,22 @@ function setAuth(auth: object): void {
 	writeFileSync(join(agentDirectory, "auth.json"), JSON.stringify(auth));
 }
 
+const refreshToken = `kilo_rt_${"A".repeat(65)}`;
+
+function storedKiloAuth(overrides: Record<string, unknown> = {}) {
+	return {
+		kilo: {
+			type: "oauth",
+			refresh: refreshToken,
+			access: "stored-gateway-token",
+			apiAccess: "stored-api-token",
+			dpopKey: "device-key",
+			expires: Date.now() + 10 * 60_000,
+			...overrides,
+		},
+	};
+}
+
 function deferred<T>() {
 	let resolve!: (value: T) => void;
 	const promise = new Promise<T>((done) => {
@@ -144,7 +160,7 @@ test("selecting a Kilo model immediately restores configured usage status", asyn
 });
 
 test("exposes Kilo credits when the custom footer is disabled", async () => {
-	setAuth({ kilo: { type: "oauth", access: "stored-access-token" } });
+	setAuth(storedKiloAuth());
 
 	const fetchMock = vi
 		.fn<typeof fetch>()
@@ -172,6 +188,34 @@ test("exposes Kilo credits when the custom footer is disabled", async () => {
 
 	expect(setStatus).toHaveBeenCalledWith("kilo-credits", "💰 $12.34");
 	expect(context.ui.setFooter).not.toHaveBeenCalled();
+	const balanceCall = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/balance"));
+	expect(balanceCall?.[1]).toMatchObject({
+		headers: expect.objectContaining({ Authorization: "Bearer stored-api-token" }),
+	});
+});
+
+test("labels UTS organization credits as personal and omits the organization header", async () => {
+	setAuth(storedKiloAuth({ accountId: "organization-id" }));
+	const fetchMock = vi
+		.fn<typeof fetch>()
+		.mockResolvedValueOnce(catalogResponse())
+		.mockResolvedValueOnce(catalogResponse())
+		.mockResolvedValueOnce(new Response(JSON.stringify({ balance: 12.34 }), { status: 200 }));
+	vi.stubGlobal("fetch", fetchMock);
+	const on = vi.fn();
+	const setStatus = vi.fn();
+	await kiloExtension(extensionApi(vi.fn(), on));
+	const context = {
+		model: { provider: "kilo" },
+		hasUI: true,
+		ui: { setFooter: vi.fn(), setStatus, theme: { fg: vi.fn((_tone, text) => text) } },
+		modelRegistry: { registerProvider: vi.fn() },
+	};
+	await Promise.all(handlers(on, "session_start").map((run) => run({}, context)));
+
+	expect(setStatus).toHaveBeenCalledWith("kilo-credits", "💰 $12.34 personal");
+	const balanceCall = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/balance"));
+	expect(balanceCall?.[1]?.headers).not.toHaveProperty("X-KiloCode-OrganizationId");
 });
 
 test("does not fetch or display credits when KILO_PI_SHOW_CREDITS is disabled", async () => {
@@ -199,11 +243,11 @@ test("registers anonymous free models from the Kilo catalog", async () => {
 	await kiloExtension(extensionApi(registerProvider, on));
 
 	expect(fetchMock).toHaveBeenCalledOnce();
-	expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.kilo.ai/api/gateway/models");
+	expect(fetchMock.mock.calls[0]?.[0]).toBe("https://ai-gateway.kilo.ai/api/v1/models");
 	expect(registerProvider).toHaveBeenCalledWith(
 		"kilo",
 		expect.objectContaining({
-			baseUrl: "https://api.kilo.ai/api/gateway",
+			baseUrl: "https://ai-gateway.kilo.ai/api/v1",
 			apiKey: "$KILO_API_KEY",
 			api: "openai-responses",
 			streamSimple: expect.any(Function),
@@ -222,10 +266,8 @@ test("registers anonymous free models from the Kilo catalog", async () => {
 	);
 });
 
-test("loads the organization catalog with stored OAuth credentials", async () => {
-	setAuth({
-		kilo: { type: "oauth", access: "stored-access-token", accountId: "organization-id" },
-	});
+test("loads the organization catalog with the stored gateway token", async () => {
+	setAuth(storedKiloAuth({ accountId: "organization-id" }));
 
 	const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(catalogResponse());
 	vi.stubGlobal("fetch", fetchMock);
@@ -234,10 +276,10 @@ test("loads the organization catalog with stored OAuth credentials", async () =>
 
 	expect(fetchMock).toHaveBeenCalledOnce();
 	expect(fetchMock).toHaveBeenCalledWith(
-		"https://api.kilo.ai/api/organizations/organization-id/models",
+		"https://ai-gateway.kilo.ai/api/v1/models",
 		expect.objectContaining({
 			headers: expect.objectContaining({
-				Authorization: "Bearer stored-access-token",
+				Authorization: "Bearer stored-gateway-token",
 				"X-KiloCode-OrganizationId": "organization-id",
 			}),
 		}),
@@ -256,7 +298,7 @@ test("loads the organization catalog with KILO_API_KEY", async () => {
 
 	expect(fetchMock).toHaveBeenCalledOnce();
 	expect(fetchMock).toHaveBeenCalledWith(
-		"https://api.kilo.ai/api/organizations/organization-id/models",
+		"https://ai-gateway.kilo.ai/api/v1/models",
 		expect.objectContaining({
 			headers: expect.objectContaining({
 				Authorization: "Bearer environment-api-key",
@@ -267,14 +309,21 @@ test("loads the organization catalog with KILO_API_KEY", async () => {
 });
 
 test("OAuth model refresh replaces Kilo models with the cached organization catalog", async () => {
-	setAuth({ kilo: { type: "oauth", access: "stored-access-token", accountId: "organization-id" } });
+	setAuth(storedKiloAuth({ accountId: "organization-id" }));
 	vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(catalogResponse()));
 	const registerProvider = vi.fn();
 
 	await kiloExtension(extensionApi(registerProvider, vi.fn()));
 	const oauth = registerProvider.mock.calls[0]?.[1]?.oauth;
 	const otherModel = { ...registeredModel, id: "other/model", provider: "other" };
-	const credentials = { access: "access-token", refresh: "access-token", expires: 0, accountId: "organization-id" };
+	const credentials = {
+		access: "access-token",
+		refresh: refreshToken,
+		apiAccess: "api-token",
+		dpopKey: "device-key",
+		expires: 0,
+		accountId: "organization-id",
+	};
 
 	expect(oauth.getApiKey(credentials)).toBe("access-token");
 	expect(oauth.modifyModels([registeredModel, otherModel], credentials)).toEqual([
@@ -295,7 +344,7 @@ const registeredModel = {
 	name: "Kilo Template",
 	api: "openai-responses",
 	provider: "kilo",
-	baseUrl: "https://api.kilo.ai/api/gateway",
+	baseUrl: "https://ai-gateway.kilo.ai/api/v1",
 	reasoning: false,
 	input: ["text"],
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -419,7 +468,7 @@ test("session_start refreshes the API-key catalog and credits", async () => {
 
 	expect(runtime.fetchMock.mock.calls).toEqual([
 		[
-			"https://api.kilo.ai/api/organizations/org-id/models",
+			"https://ai-gateway.kilo.ai/api/v1/models",
 			expect.objectContaining({
 				headers: expect.objectContaining({
 					Authorization: "Bearer api-key",
@@ -428,7 +477,7 @@ test("session_start refreshes the API-key catalog and credits", async () => {
 			}),
 		],
 		[
-			"https://api.kilo.ai/api/organizations/org-id/models",
+			"https://ai-gateway.kilo.ai/api/v1/models",
 			expect.objectContaining({
 				headers: expect.objectContaining({
 					Authorization: "Bearer api-key",
@@ -497,7 +546,7 @@ test.each([
 
 test.each([
 	["API key", {}, "api-key", undefined],
-	["OAuth", { kilo: { type: "oauth", access: "oauth-token" } }, "", undefined],
+	["OAuth", storedKiloAuth(), "", undefined],
 	[
 		"unauthenticated",
 		{},
