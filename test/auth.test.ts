@@ -1170,6 +1170,41 @@ describe("browser PKCE sign-in", () => {
 		expect(readState(directory).revoke).toEqual([]);
 	});
 
+	test("local shutdown re-references an idle cancelled recovery timer", async () => {
+		let scheduled: ReturnType<typeof setTimeout> | undefined;
+		const realSetTimeout = globalThis.setTimeout;
+		const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+			fn: (...args: unknown[]) => void,
+			delay?: number,
+			...args: unknown[]
+		) => {
+			const timer = realSetTimeout(fn, delay === 1000 ? 30 : delay, ...args);
+			if (delay === 1000) scheduled = timer;
+			return timer;
+		}) as typeof setTimeout);
+		const fetchMock = browserFetch([]);
+		fetchMock
+			.mockImplementationOnce(async () => {
+				controller.abort();
+				return oauthError("temporarily_unavailable", 503);
+			})
+			.mockResolvedValueOnce(mintResponse())
+			.mockResolvedValueOnce(new Response(null, { status: 200 }));
+		try {
+			const { login, authorize } = browserAttempt(controller.signal);
+			expect((await browse(callbackUrl(await authorize))).status).toBe(400);
+			await expect(login).rejects.toThrow("Login cancelled");
+			expect(scheduled?.hasRef()).toBe(false);
+
+			const shutdown = reconcileKiloGrants({ force: true, local: true });
+			expect(scheduled?.hasRef()).toBe(true);
+			await shutdown;
+			expect(readState(directory).revoke).toEqual([]);
+		} finally {
+			setTimeoutSpy.mockRestore();
+		}
+	});
+
 	test.each([
 		["browser", "valid"],
 		["browser", "malformed"],

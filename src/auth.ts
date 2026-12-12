@@ -685,7 +685,11 @@ async function discardGrant(refresh: string, mode: "background" | "foreground"):
 	if (mode === "foreground") await revoke;
 }
 
-const pendingGrantRecoveries = new Set<Promise<void>>();
+interface PendingGrantRecovery {
+	promise: Promise<void>;
+	retain(): void;
+}
+const pendingGrantRecoveries = new Set<PendingGrantRecovery>();
 let reconcileAt = 0;
 let reconcileFlight: Promise<void> | undefined;
 let revokeRetryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -779,7 +783,9 @@ function scheduleRevokeRetry(): void {
  */
 export function reconcileKiloGrants(options: { force?: boolean; local?: boolean } = {}): Promise<void> {
 	if (options.local && pendingGrantRecoveries.size > 0) {
-		return Promise.all(pendingGrantRecoveries).then(() => reconcileKiloGrants(options));
+		const entries = [...pendingGrantRecoveries];
+		for (const entry of entries) entry.retain();
+		return Promise.all(entries.map((entry) => entry.promise)).then(() => reconcileKiloGrants(options));
 	}
 	const run = async (): Promise<void> => {
 		const inFlight = reconcileFlight;
@@ -1006,10 +1012,23 @@ function recoverCancelledCode(
 	deadline: number,
 	attemptsUsed: number,
 ): void {
-	const recovery = (async () => {
+	let retained = false;
+	let activeTimer: ReturnType<typeof setTimeout> | undefined;
+	const entry: PendingGrantRecovery = {
+		promise: Promise.resolve(),
+		retain() {
+			retained = true;
+			activeTimer?.ref?.();
+		},
+	};
+	entry.promise = (async () => {
 		for (let attempt = attemptsUsed; attempt <= MAX_TRANSIENT_RETRIES && retryAt < deadline; attempt += 1) {
 			const { promise, resolve } = Promise.withResolvers<void>();
-			setTimeout(resolve, Math.max(0, retryAt - Date.now())).unref?.();
+			activeTimer = setTimeout(() => {
+				activeTimer = undefined;
+				resolve();
+			}, Math.max(0, retryAt - Date.now()));
+			if (!retained) activeTimer.unref?.();
 			await promise;
 			const remaining = deadline - Date.now();
 			if (remaining <= 0) return;
@@ -1031,8 +1050,11 @@ function recoverCancelledCode(
 		}
 	})()
 		.catch(() => console.warn("[kilo] Could not recover the cancelled Kilo sign-in."))
-		.finally(() => pendingGrantRecoveries.delete(recovery));
-	pendingGrantRecoveries.add(recovery);
+		.finally(() => {
+			activeTimer = undefined;
+			pendingGrantRecoveries.delete(entry);
+		});
+	pendingGrantRecoveries.add(entry);
 }
 
 async function redeemCode(
