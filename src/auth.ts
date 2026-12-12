@@ -617,6 +617,24 @@ async function revokeGrant(refresh: string, signal?: AbortSignal): Promise<void>
 /** Grants this process issued; a shutdown may treat one as abandoned without the long grace. */
 const locallyIssuedGrantIds = new Set<string>();
 
+function findPreparingGrant(refresh: string): GrantFile | undefined {
+	const grantId = refreshGrantId(refresh);
+	if (grantId === undefined) return;
+	try {
+		const grant: unknown = JSON.parse(readFileSync(grantFilePath(grantId), "utf8"));
+		if (
+			Value.Check(GrantFile, grant) &&
+			grant.refresh === refresh &&
+			grant.grantId === grantId &&
+			grant.state === "pending"
+		) {
+			return grant;
+		}
+	} catch (error) {
+		if (!errorCode(error, "ENOENT") && !(error instanceof SyntaxError)) throw error;
+	}
+}
+
 function recordNewGrant(refresh: string, phase: "preparing" | "handoff"): void {
 	const grantId = refreshGrantId(refresh);
 	if (grantId === undefined) throw invalidResponse();
@@ -667,6 +685,7 @@ async function discardGrant(refresh: string, mode: "background" | "foreground"):
 	if (mode === "foreground") await revoke;
 }
 
+const pendingGrantRecoveries = new Set<Promise<void>>();
 let reconcileAt = 0;
 let reconcileFlight: Promise<void> | undefined;
 let revokeRetryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -759,6 +778,9 @@ function scheduleRevokeRetry(): void {
  * auth.json is treated as unknown rather than as a sign-out.
  */
 export function reconcileKiloGrants(options: { force?: boolean; local?: boolean } = {}): Promise<void> {
+	if (options.local && pendingGrantRecoveries.size > 0) {
+		return Promise.all(pendingGrantRecoveries).then(() => reconcileKiloGrants(options));
+	}
 	const run = async (): Promise<void> => {
 		const inFlight = reconcileFlight;
 		if (inFlight) {
@@ -968,29 +990,49 @@ function useDeviceCode(): boolean {
 	);
 }
 
-function recoverCancelledCode(body: URLSearchParams, key: string, retryAt: number, deadline: number): void {
-	const timer = setTimeout(
-		() => {
+function isRetryableCodeExchange(error: unknown): error is KiloAuthError {
+	return (
+		error instanceof KiloAuthError &&
+		error.status === 503 &&
+		error.code === "temporarily_unavailable" &&
+		error.refreshToken === undefined
+	);
+}
+
+function recoverCancelledCode(
+	body: URLSearchParams,
+	key: string,
+	retryAt: number,
+	deadline: number,
+	attemptsUsed: number,
+): void {
+	const recovery = (async () => {
+		for (let attempt = attemptsUsed; attempt <= MAX_TRANSIENT_RETRIES && retryAt < deadline; attempt += 1) {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setTimeout(resolve, Math.max(0, retryAt - Date.now())).unref?.();
+			await promise;
 			const remaining = deadline - Date.now();
 			if (remaining <= 0) return;
-			void requestTokens(body, key, AbortSignal.timeout(remaining))
-				.then(
-					(response) => response.refresh_token,
-					(error: unknown) => {
-						if (error instanceof KiloAuthError) {
-							if (error.refreshToken !== undefined) return error.refreshToken;
-							if (error.code === "invalid_grant") return;
-						}
-						console.warn("[kilo] Could not recover the cancelled Kilo sign-in.");
-					},
-				)
-				.then((refresh) => {
-					if (refresh !== undefined) return discardGrant(refresh, "background");
-				});
-		},
-		Math.max(0, retryAt - Date.now()),
-	);
-	timer.unref?.();
+			try {
+				const { refresh_token } = await requestTokens(body, key, AbortSignal.timeout(remaining));
+				if (refresh_token !== undefined) await discardGrant(refresh_token, "background");
+				return;
+			} catch (error) {
+				if (error instanceof KiloAuthError) {
+					if (error.refreshToken !== undefined) {
+						await discardGrant(error.refreshToken, "background");
+						return;
+					}
+					if (error.code === "invalid_grant") return;
+				}
+				if (!isRetryableCodeExchange(error)) throw error;
+				retryAt = Date.now() + Math.max(1000 * (attempt + 1), error.retryAfterMs);
+			}
+		}
+	})()
+		.catch(() => console.warn("[kilo] Could not recover the cancelled Kilo sign-in."))
+		.finally(() => pendingGrantRecoveries.delete(recovery));
+	pendingGrantRecoveries.add(recovery);
 }
 
 async function redeemCode(
@@ -1018,23 +1060,16 @@ async function redeemCode(
 				// UTS can mint before the response arrives; keep reading so cancellation can revoke the grant.
 				return await requestTokens(body, key, timeout.signal);
 			} catch (error) {
-				if (
-					!(error instanceof KiloAuthError) ||
-					error.status !== 503 ||
-					error.code !== "temporarily_unavailable" ||
-					error.refreshToken !== undefined
-				) {
-					throw error;
-				}
+				if (!isRetryableCodeExchange(error) || retries === MAX_TRANSIENT_RETRIES) throw error;
 				const delay = Math.max(1000 * (retries + 1), error.retryAfterMs);
 				const retryAt = Date.now() + delay;
 				if (retryAt >= deadline) throw error;
 				try {
-					if (signal?.aborted || retries === MAX_TRANSIENT_RETRIES) throw error;
+					if (signal?.aborted) throw error;
 					await abortableSleep(delay, signal);
 				} finally {
 					// UTS can commit the grant before a signing failure. Only recovery, not login, survives cancellation.
-					if (signal?.aborted) recoverCancelledCode(body, key, retryAt, deadline);
+					if (signal?.aborted) recoverCancelledCode(body, key, retryAt, deadline, retries + 1);
 				}
 			}
 		}
@@ -1093,6 +1128,12 @@ export async function loginKilo(
 		if (signal?.aborted) throw new Error("Login cancelled");
 		await prepare?.(credentials);
 		if (signal?.aborted) throw new Error("Login cancelled");
+		const grant = findPreparingGrant(credentials.refresh);
+		if (!grant || grant.since === undefined || Date.now() - grant.since > GRANT_PENDING_GRACE_MS) {
+			refresh = undefined;
+			if (grant) await discardGrant(grant.refresh, "background");
+			throw new KiloAuthError("Kilo sign-in expired before completion. Run /login kilo to sign in again.");
+		}
 		recordNewGrant(credentials.refresh, "handoff");
 		return credentials;
 	} catch (error) {

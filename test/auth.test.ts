@@ -1091,6 +1091,86 @@ describe("browser PKCE sign-in", () => {
 	});
 
 	test.each([
+		["confirms revocation", "7", 3],
+		["stops at the deadline", "44", 2],
+		["stops after the remaining budget", "7", 3],
+	])("cancelled browser recovery %s on repeated 503s", async (scenario, retryAfter, tokenPosts) => {
+		vi.useFakeTimers();
+		const accepted = Promise.withResolvers<void>();
+		const transient = () => oauthError("temporarily_unavailable", 503, { "Retry-After": retryAfter });
+		const revokes = scenario === "confirms revocation";
+		const fetchMock = browserFetch([
+			transient(),
+			revokes ? mintResponse() : transient(),
+			new Response(null, { status: 200 }),
+		]);
+		fetchMock.mockImplementationOnce(async () => {
+			accepted.resolve();
+			controller.abort();
+			return oauthError("temporarily_unavailable", 503);
+		});
+		const { login, authorize } = browserAttempt(controller.signal);
+		const page = browse(callbackUrl(await authorize));
+		void page.catch(() => undefined);
+		await accepted.promise;
+		await expect(login).rejects.toThrow("Login cancelled");
+		expect((await page).status).toBe(400);
+		expect(fetchMock).toHaveBeenCalledOnce();
+
+		await vi.advanceTimersByTimeAsync(7999);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		await vi.advanceTimersByTimeAsync(45_000);
+		await reconcileKiloGrants({ force: true, local: true });
+		const posts = fetchMock.mock.calls.filter(([url]) => url === `${UTS_ISSUER}/token`);
+		expect(posts).toHaveLength(tokenPosts);
+		const revoke = fetchMock.mock.calls[tokenPosts];
+		if (revokes) {
+			expect(revoke?.[0]).toBe(`${UTS_ISSUER}/revoke`);
+			expect(formBody(revoke?.[1]).get("token")).toBe(refresh);
+		} else {
+			expect(revoke).toBeUndefined();
+		}
+	});
+
+	test("local reconciliation waits for cancelled recovery to journal and revoke", async () => {
+		vi.useFakeTimers();
+		const recovering = Promise.withResolvers<Response>();
+		const revoking = Promise.withResolvers<Response>();
+		const fetchMock = browserFetch([]);
+		fetchMock
+			.mockImplementationOnce(async () => {
+				controller.abort();
+				return oauthError("temporarily_unavailable", 503);
+			})
+			.mockImplementationOnce(() => recovering.promise)
+			.mockImplementationOnce(() => revoking.promise);
+		const { login, authorize } = browserAttempt(controller.signal);
+		expect((await browse(callbackUrl(await authorize))).status).toBe(400);
+		await expect(login).rejects.toThrow("Login cancelled");
+
+		let finished = false;
+		const shutdown = reconcileKiloGrants({ force: true, local: true }).then(() => {
+			finished = true;
+		});
+		try {
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(fetchMock.mock.calls[1]?.[0]).toBe(`${UTS_ISSUER}/token`);
+			expect(finished).toBe(false);
+			recovering.resolve(mintResponse());
+			await vi.advanceTimersByTimeAsync(0);
+			expect(readState(directory).revoke).toEqual([primary]);
+			expect(fetchMock.mock.calls[2]?.[0]).toBe(`${UTS_ISSUER}/revoke`);
+			expect(finished).toBe(false);
+		} finally {
+			recovering.resolve(mintResponse());
+			revoking.resolve(new Response(null, { status: 200 }));
+			await shutdown;
+			await reconcileKiloGrants({ force: true, local: true });
+		}
+		expect(readState(directory).revoke).toEqual([]);
+	});
+
+	test.each([
 		["browser", "valid"],
 		["browser", "malformed"],
 		["device", "valid"],
@@ -1825,6 +1905,49 @@ describe("device-code sign-in", () => {
 			await reconcileKiloGrants({ force: true });
 		}
 		expect(readState(directory).revoke).toEqual([]);
+	});
+
+	test.each(["removed", "revoking", "expired"])("rejects a %s grant after the account picker", async (state) => {
+		vi.useFakeTimers();
+		const directory = withAuthFile("{}");
+		const picking = Promise.withResolvers<void>();
+		const picked = Promise.withResolvers<string>();
+		const onSelect = () => {
+			picking.resolve();
+			return picked.promise;
+		};
+		const fetchMock = fetchSequence([
+			deviceResponse(),
+			mintResponse(),
+			Response.json({ organizations: [{ id: "team", name: "Team" }] }),
+			new Response(null, { status: 200 }),
+		]);
+		const login = loginKilo(loginCallbacks({ onSelect }));
+		void login.catch(() => undefined);
+		await vi.advanceTimersByTimeAsync(5000);
+		await picking.promise;
+		const file = join(directory, GRANT_DIRECTORY, `${sid}.json`);
+		expect(existsSync(file)).toBe(true);
+		if (state === "removed") rmSync(file);
+		else if (state === "revoking") writeState(directory, { pending: [], revoke: [primary] });
+		else await vi.advanceTimersByTimeAsync(15 * 60_000 + 1);
+		picked.resolve("team");
+
+		await expect(login).rejects.toThrow("Kilo sign-in expired before completion. Run /login kilo to sign in again.");
+		expect(readStoredKiloCredentials()).toBeUndefined();
+		expect(readState(directory).pending).toEqual([]);
+		if (state === "revoking") {
+			expect(readState(directory).revoke).toEqual([primary]);
+			expect(fetchMock).toHaveBeenCalledTimes(3);
+		} else {
+			if (state === "expired") {
+				await reconcileKiloGrants({ force: true });
+				expect(formBody(fetchMock.mock.calls[3]?.[1]).get("token")).toBe(refresh);
+			} else {
+				expect(fetchMock).toHaveBeenCalledTimes(3);
+			}
+			expect(existsSync(file)).toBe(false);
+		}
 	});
 
 	test("revokes when the picker returns a choice that was not offered", async () => {
