@@ -969,24 +969,27 @@ function useDeviceCode(): boolean {
 }
 
 function recoverCancelledCode(body: URLSearchParams, key: string, retryAt: number, deadline: number): void {
-	const timer = setTimeout(() => {
-		const remaining = deadline - Date.now();
-		if (remaining <= 0) return;
-		void requestTokens(body, key, AbortSignal.timeout(remaining))
-			.then(
-				(response) => response.refresh_token,
-				(error: unknown) => {
-					if (error instanceof KiloAuthError) {
-						if (error.refreshToken !== undefined) return error.refreshToken;
-						if (error.code === "invalid_grant") return;
-					}
-					console.warn("[kilo] Could not recover the cancelled Kilo sign-in.");
-				},
-			)
-			.then((refresh) => {
-				if (refresh !== undefined) return discardGrant(refresh, "background");
-			});
-	}, Math.max(0, retryAt - Date.now()));
+	const timer = setTimeout(
+		() => {
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) return;
+			void requestTokens(body, key, AbortSignal.timeout(remaining))
+				.then(
+					(response) => response.refresh_token,
+					(error: unknown) => {
+						if (error instanceof KiloAuthError) {
+							if (error.refreshToken !== undefined) return error.refreshToken;
+							if (error.code === "invalid_grant") return;
+						}
+						console.warn("[kilo] Could not recover the cancelled Kilo sign-in.");
+					},
+				)
+				.then((refresh) => {
+					if (refresh !== undefined) return discardGrant(refresh, "background");
+				});
+		},
+		Math.max(0, retryAt - Date.now()),
+	);
 	timer.unref?.();
 }
 

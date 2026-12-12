@@ -1345,7 +1345,11 @@ describe("Pi catalog handoff", () => {
 		const credentials = await login;
 		writeFileSync(join(directory, "auth.json"), JSON.stringify({ kilo: { ...credentials, type: "oauth" } }));
 
-		const template = { ...registeredModel, id: "free/fallback", headers: { "X-KiloCode-OrganizationId": "old-team" } };
+		const template = {
+			...registeredModel,
+			id: "free/fallback",
+			headers: { "X-KiloCode-OrganizationId": "old-team" },
+		};
 		const other = { ...registeredModel, provider: "other", headers: { "X-Other": "keep" } };
 		expect(fetchMock.mock.calls[0]?.[1]?.headers).toMatchObject({ "X-KiloCode-OrganizationId": "old-team" });
 		const models = oauth.modifyModels?.([template, other], credentials);
@@ -1736,9 +1740,7 @@ describe("device-code sign-in", () => {
 		const controller = new AbortController();
 		const fetched = fetchSequence([deviceResponse()]);
 		const waiting = Promise.withResolvers<void>();
-		const login = loginKilo(
-			loginCallbacks({ signal: controller.signal, onDeviceCode: () => waiting.resolve() }),
-		);
+		const login = loginKilo(loginCallbacks({ signal: controller.signal, onDeviceCode: () => waiting.resolve() }));
 		const rejected = expect(login).rejects.toThrow("Login cancelled");
 		void rejected.catch(() => undefined);
 		await waiting.promise;
