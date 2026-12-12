@@ -15,7 +15,7 @@ import { request, Server } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { OAuthCredentials, OAuthLoginCallbacks } from "@earendil-works/pi-ai";
+import type { Api, Model, OAuthCredentials, OAuthLoginCallbacks } from "@earendil-works/pi-ai";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, type Mock, test, vi } from "vitest";
 import {
@@ -1028,8 +1028,80 @@ describe("browser PKCE sign-in", () => {
 		expect(fetchMock).toHaveBeenCalledOnce();
 	});
 
-	test.each(["valid", "malformed"])("revokes a refresh from a %s body delivered after cancellation", async (kind) => {
-		const fetchMock = browserFetch([new Response(null, { status: 200 })]);
+	test.each([
+		["response", "malformed"],
+		["delay", "valid"],
+		["delay", "invalid_grant"],
+		["response", "outside deadline"],
+	])("recovers a cancelled browser exchange during the %s with recovery result %s", async (when, result) => {
+		vi.useFakeTimers();
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+		const firstPost = Promise.withResolvers<void>();
+		const recovered =
+			result === "valid"
+				? mintResponse()
+				: result === "malformed"
+					? Response.json({ refresh_token: refresh, access_token: "invalid" })
+					: oauthError("invalid_grant");
+		const revokes = result === "valid" || result === "malformed";
+		const fetchMock = browserFetch(revokes ? [recovered, new Response(null, { status: 200 })] : [recovered]);
+		fetchMock.mockImplementationOnce(async () => {
+			firstPost.resolve();
+			if (when === "response") controller.abort();
+			return oauthError("temporarily_unavailable", 503, {
+				"Retry-After": result === "outside deadline" ? "45" : "3",
+			});
+		});
+		const { login, authorize } = browserAttempt(controller.signal);
+		const rejected = expect(login).rejects.toThrow("Login cancelled");
+		void rejected.catch(() => undefined);
+		const page = browse(callbackUrl(await authorize));
+		void page.catch(() => undefined);
+		await firstPost.promise;
+		const elapsed = when === "delay" ? 500 : 0;
+		await vi.advanceTimersByTimeAsync(elapsed);
+		if (when === "delay") controller.abort();
+		expect((await page).status).toBe(400);
+		await rejected;
+		expect(fetchMock).toHaveBeenCalledOnce();
+		expect(readState(directory).pending).toEqual([]);
+
+		await vi.advanceTimersByTimeAsync(2999 - elapsed);
+		expect(fetchMock).toHaveBeenCalledOnce();
+		await vi.advanceTimersByTimeAsync(1);
+		if (result !== "outside deadline") {
+			const [, first] = fetchMock.mock.calls[0] ?? [];
+			const [url, retry] = fetchMock.mock.calls[1] ?? [];
+			expect(url).toBe(`${UTS_ISSUER}/token`);
+			expect(formBody(retry).toString()).toBe(formBody(first).toString());
+			expect(retry?.signal?.aborted).toBe(false);
+			const [originalKey, originalClaim] = new Headers(first?.headers).get("DPoP")?.split(".") ?? [];
+			const [retryKey, retryClaim] = new Headers(retry?.headers).get("DPoP")?.split(".") ?? [];
+			expect(retryKey).toBe(originalKey);
+			expect(retryClaim).not.toBe(originalClaim);
+		}
+		await vi.advanceTimersByTimeAsync(45_000);
+		await reconcileKiloGrants({ force: true });
+		const requests =
+			result === "outside deadline" ? ["/token"] : revokes ? ["/token", "/token", "/revoke"] : ["/token", "/token"];
+		expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual(requests);
+		if (revokes) expect(formBody(fetchMock.mock.calls[2]?.[1]).get("token")).toBe(refresh);
+		expect(readState(directory).revoke).toEqual([]);
+		expect(warn).not.toHaveBeenCalled();
+	});
+
+	test.each([
+		["browser", "valid"],
+		["browser", "malformed"],
+		["device", "valid"],
+		["device", "malformed"],
+	])("revokes a refresh from a %s %s body delivered after cancellation", async (mode, kind) => {
+		if (mode === "device") {
+			vi.useFakeTimers();
+			vi.stubEnv("KILO_DEVICE_AUTH", "1");
+		}
+		const revokeResponse = new Response(null, { status: 200 });
+		const fetchMock = mode === "browser" ? browserFetch([revokeResponse]) : fetchSequence([deviceResponse()]);
 		const bodyStarted = Promise.withResolvers<void>();
 		const deliver = Promise.withResolvers<void>();
 		const payload: unknown =
@@ -1053,18 +1125,22 @@ describe("browser PKCE sign-in", () => {
 			);
 			return new Response(body);
 		});
-		const { login, authorize } = browserAttempt(controller.signal);
+		if (mode === "device") fetchMock.mockResolvedValueOnce(revokeResponse);
+		const browser = mode === "browser" ? browserAttempt(controller.signal) : undefined;
+		const login = browser?.login ?? loginKilo(loginCallbacks({ signal: controller.signal }));
 		const rejected = expect(login).rejects.toThrow("Login cancelled");
-		const page = browse(callbackUrl(await authorize));
-		void page.catch(() => undefined);
+		void rejected.catch(() => undefined);
+		const page = browser && browse(callbackUrl(await browser.authorize));
+		void page?.catch(() => undefined);
+		if (!browser) await vi.advanceTimersByTimeAsync(5000);
 		await bodyStarted.promise;
 		controller.abort();
 		deliver.resolve();
-		expect((await page).status).toBe(400);
+		if (page) expect((await page).status).toBe(400);
 		await rejected;
 		await reconcileKiloGrants({ force: true });
 
-		const revoke = fetchMock.mock.calls[1];
+		const revoke = fetchMock.mock.calls[browser ? 1 : 2];
 		expect(revoke?.[0]).toBe(`${UTS_ISSUER}/revoke`);
 		expect(formBody(revoke?.[1]).get("token")).toBe(refresh);
 		expect(revoke?.[1]?.signal?.aborted).toBe(false);
@@ -1156,6 +1232,24 @@ describe("sign-in mode selection", () => {
 
 describe("Pi catalog handoff", () => {
 	let shutdown: (() => Promise<void>) | undefined;
+	const startupModel = {
+		id: "old/model",
+		name: "Old account model",
+		context_length: 10_000,
+		pricing: { prompt: "0", completion: "0" },
+	};
+	const registeredModel: Model<Api> = {
+		id: startupModel.id,
+		name: startupModel.name,
+		api: "openai-responses",
+		provider: "kilo",
+		baseUrl: KILO_GATEWAY_BASE,
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1000,
+		maxTokens: 100,
+	};
 
 	beforeEach(() => {
 		vi.useFakeTimers();
@@ -1232,19 +1326,41 @@ describe("Pi catalog handoff", () => {
 		}
 	});
 
+	test("uses the selected billing organization on startup models after a catalog outage", async () => {
+		const directory = withStoredCredential({ refresh: replacement.refresh, accountId: "old-team" });
+		const fetchMock = fetchSequence([
+			Response.json({ data: [startupModel] }),
+			deviceResponse(),
+			mintResponse(),
+			Response.json({ organizations: [{ id: "new-team", name: "New team" }] }),
+			new Response(null, { status: 503 }),
+			new Response(null, { status: 200 }),
+		]);
+		const oauth = await loadProvider();
+		const login = oauth.login(loginCallbacks({ onSelect: vi.fn().mockResolvedValue("new-team") }));
+		await vi.advanceTimersByTimeAsync(5000);
+		const credentials = await login;
+		writeFileSync(join(directory, "auth.json"), JSON.stringify({ kilo: { ...credentials, type: "oauth" } }));
+
+		const existing = [
+			{ ...registeredModel, headers: { "X-KiloCode-OrganizationId": "old-team", "X-Other": "keep" } },
+			{ ...registeredModel, provider: "other", headers: { "X-Other": "keep" } },
+		];
+		expect(fetchMock.mock.calls[0]?.[1]?.headers).toMatchObject({ "X-KiloCode-OrganizationId": "old-team" });
+		expect(fetchMock.mock.calls[4]?.[1]?.headers).toMatchObject({ "X-KiloCode-OrganizationId": "new-team" });
+		expect(oauth.modifyModels?.(existing, credentials)).toMatchObject([
+			{ id: startupModel.id, headers: { "X-KiloCode-OrganizationId": "new-team", "X-Other": "keep" } },
+			existing[1],
+		]);
+	});
+
 	test("keeps the previous account catalog when recording the handoff fails", async () => {
 		const previous = storedCredential({ refresh: replacement.refresh, accountId: "old-team" });
 		const directory = withAuthFile(JSON.stringify({ kilo: previous }));
 		writeState(directory, { pending: [], active: replacement });
 		const oldGrant = join(directory, GRANT_DIRECTORY, `${replacement.grantId}.json`);
-		const oldCatalog = {
-			id: "old/model",
-			name: "Old account model",
-			context_length: 10_000,
-			pricing: { prompt: "0", completion: "0" },
-		};
 		const fetchMock = fetchSequence([
-			Response.json({ data: [oldCatalog] }),
+			Response.json({ data: [startupModel] }),
 			deviceResponse(),
 			mintResponse(),
 			Response.json({ organizations: [{ id: "new-team", name: "New team" }] }),
@@ -1253,7 +1369,7 @@ describe("Pi catalog handoff", () => {
 			.mockImplementationOnce(async () => {
 				renameSync(oldGrant, `${oldGrant}.held`);
 				mkdirSync(oldGrant);
-				return Response.json({ data: [{ ...oldCatalog, id: "new/model" }] });
+				return Response.json({ data: [{ ...startupModel, id: "new/model" }] });
 			})
 			.mockResolvedValueOnce(new Response(null, { status: 200 }));
 		const oauth = await loadProvider();
@@ -1266,23 +1382,7 @@ describe("Pi catalog handoff", () => {
 			expect(fetchMock.mock.calls[4]?.[1]?.headers).toMatchObject({ "X-KiloCode-OrganizationId": "new-team" });
 			expect(fetchMock.mock.calls[5]?.[0]).toBe(`${UTS_ISSUER}/revoke`);
 			expect(readStoredKiloCredentials()?.accountId).toBe("old-team");
-			const models = oauth.modifyModels?.(
-				[
-					{
-						id: "template",
-						name: "Template",
-						api: "openai-responses",
-						provider: "kilo",
-						baseUrl: KILO_GATEWAY_BASE,
-						reasoning: false,
-						input: ["text"],
-						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-						contextWindow: 1000,
-						maxTokens: 100,
-					},
-				],
-				previous,
-			);
+			const models = oauth.modifyModels?.([registeredModel], previous);
 			expect(models).toMatchObject([{ id: "old/model", headers: { "X-KiloCode-OrganizationId": "old-team" } }]);
 		} finally {
 			if (existsSync(`${oldGrant}.held`)) {
@@ -1632,7 +1732,26 @@ describe("device-code sign-in", () => {
 		await rejection;
 	});
 
-	test("propagates profile cancellation and revokes before handing off", async () => {
+	test("does not dispatch a device token request after cancellation during the polling interval", async () => {
+		vi.useFakeTimers();
+		withAuthFile("{}");
+		const controller = new AbortController();
+		const fetched = fetchSequence([deviceResponse()]);
+		const waiting = Promise.withResolvers<void>();
+		const login = loginKilo(
+			loginCallbacks({ signal: controller.signal, onDeviceCode: () => waiting.resolve() }),
+		);
+		const rejected = expect(login).rejects.toThrow("Login cancelled");
+		void rejected.catch(() => undefined);
+		await waiting.promise;
+		await vi.advanceTimersByTimeAsync(4999);
+		controller.abort();
+		await rejected;
+		await vi.advanceTimersByTimeAsync(1);
+		expect(fetched.mock.calls.map(([url]) => url)).toEqual([`${UTS_ISSUER}/device_authorization`]);
+	});
+
+	test("journals the mint before profile lookup and revokes on profile cancellation", async () => {
 		vi.useFakeTimers();
 		const directory = withAuthFile("{}");
 		const controller = new AbortController();
@@ -1654,9 +1773,11 @@ describe("device-code sign-in", () => {
 		await vi.advanceTimersByTimeAsync(5000);
 
 		const signal = await observed.promise;
+		const pending = readState(directory).pending;
 		controller.abort();
 		profile.resolve(profileResponse());
 		await rejected;
+		expect(pending).toEqual([{ refresh, grantId: sid, since: Date.now() }]);
 		expect(signal?.aborted).toBe(true);
 		expect(onSelect).not.toHaveBeenCalled();
 		expect(prepare).not.toHaveBeenCalled();
@@ -1688,9 +1809,11 @@ describe("device-code sign-in", () => {
 		const outcome = login.catch((error: unknown) => error);
 		await vi.advanceTimersByTimeAsync(5000);
 		await picking.promise;
+		const pending = readState(directory).pending;
 		controller.abort();
 
 		try {
+			expect(pending).toEqual([{ refresh, grantId: sid, since: Date.now() }]);
 			const settled = await Promise.race([outcome, vi.advanceTimersByTimeAsync(0).then(() => "still waiting")]);
 			expect(settled).toMatchObject({ message: "Login cancelled" });
 			expect(fetchMock.mock.calls[3]?.[0]).toBe(`${UTS_ISSUER}/revoke`);
@@ -1803,7 +1926,6 @@ describe("device-code sign-in", () => {
 		const fetchMock = fetchSequence([
 			deviceResponse({ interval: 1 }),
 			mintResponse(),
-			profileResponse(),
 			new Response(null, { status: 200 }),
 		]);
 		chmodSync(directory, 0o500);

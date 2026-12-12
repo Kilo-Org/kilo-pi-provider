@@ -191,7 +191,14 @@ export function mergeKiloCatalogModels(
 	catalog: readonly KiloChatModelConfig[],
 	organizationId?: string,
 ): Model<Api>[] {
-	if (catalog.length === 0) return models;
+	if (catalog.length === 0) {
+		if (!organizationId) return models;
+		return models.map((model) =>
+			model.provider === "kilo"
+				? { ...model, headers: withOrganizationHeader(model.headers ?? {}, organizationId) }
+				: model,
+		);
+	}
 	// Use an existing kilo model as a template for provider metadata
 	const template = models.find((m) => m.provider === "kilo");
 	if (!template) return models;

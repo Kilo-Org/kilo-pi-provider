@@ -907,9 +907,10 @@ async function pollDeviceAuthorization(
 			throw new KiloAuthError("Authentication timed out. Please try again.", { retryable: true });
 		}
 		await abortableSleep(delay, signal);
+		signal?.throwIfAborted();
 
 		try {
-			return await requestTokens(body, key, signal);
+			return await requestTokens(body, key);
 		} catch (error) {
 			if (!(error instanceof KiloAuthError) || error.refreshToken !== undefined || signal?.aborted) throw error;
 			if (error.code === "authorization_pending") {
@@ -967,6 +968,28 @@ function useDeviceCode(): boolean {
 	);
 }
 
+function recoverCancelledCode(body: URLSearchParams, key: string, retryAt: number, deadline: number): void {
+	const timer = setTimeout(() => {
+		const remaining = deadline - Date.now();
+		if (remaining <= 0) return;
+		void requestTokens(body, key, AbortSignal.timeout(remaining))
+			.then(
+				(response) => response.refresh_token,
+				(error: unknown) => {
+					if (error instanceof KiloAuthError) {
+						if (error.refreshToken !== undefined) return error.refreshToken;
+						if (error.code === "invalid_grant") return;
+					}
+					console.warn("[kilo] Could not recover the cancelled Kilo sign-in.");
+				},
+			)
+			.then((refresh) => {
+				if (refresh !== undefined) return discardGrant(refresh, "background");
+			});
+	}, Math.max(0, retryAt - Date.now()));
+	timer.unref?.();
+}
+
 async function redeemCode(
 	code: string,
 	redirectUri: string,
@@ -996,14 +1019,20 @@ async function redeemCode(
 					!(error instanceof KiloAuthError) ||
 					error.status !== 503 ||
 					error.code !== "temporarily_unavailable" ||
-					error.refreshToken !== undefined ||
-					retries === MAX_TRANSIENT_RETRIES
+					error.refreshToken !== undefined
 				) {
 					throw error;
 				}
 				const delay = Math.max(1000 * (retries + 1), error.retryAfterMs);
-				if (delay >= deadline - Date.now()) throw error;
-				await abortableSleep(delay, signal);
+				const retryAt = Date.now() + delay;
+				if (retryAt >= deadline) throw error;
+				try {
+					if (signal?.aborted || retries === MAX_TRANSIENT_RETRIES) throw error;
+					await abortableSleep(delay, signal);
+				} finally {
+					// UTS can commit the grant before a signing failure. Only recovery, not login, survives cancellation.
+					if (signal?.aborted) recoverCancelledCode(body, key, retryAt, deadline);
+				}
 			}
 		}
 	} finally {
@@ -1023,7 +1052,9 @@ export async function loginKilo(
 		if (refresh === undefined || response.refresh_token_expires_in === undefined) {
 			throw new KiloAuthError("Kilo did not issue a refresh grant. Please try again.");
 		}
-		return { refresh, ...selectTokens(response, refresh) };
+		const access = selectTokens(response, refresh);
+		recordNewGrant(refresh, "preparing");
+		return { refresh, ...access };
 	};
 	try {
 		if (signal?.aborted) throw new Error("Login cancelled");
@@ -1057,11 +1088,8 @@ export async function loginKilo(
 			...(organizationId ? { accountId: organizationId } : {}),
 		};
 		if (signal?.aborted) throw new Error("Login cancelled");
-		if (prepare) {
-			recordNewGrant(credentials.refresh, "preparing");
-			await prepare(credentials);
-			if (signal?.aborted) throw new Error("Login cancelled");
-		}
+		await prepare?.(credentials);
+		if (signal?.aborted) throw new Error("Login cancelled");
 		recordNewGrant(credentials.refresh, "handoff");
 		return credentials;
 	} catch (error) {
