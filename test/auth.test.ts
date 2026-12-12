@@ -1,4 +1,4 @@
-import { createPublicKey, verify } from "node:crypto";
+import { createHash, createPublicKey, verify } from "node:crypto";
 import {
 	chmodSync,
 	existsSync,
@@ -9,12 +9,13 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
+import { request, Server } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@earendil-works/pi-ai";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { afterEach, describe, expect, type Mock, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, type Mock, test, vi } from "vitest";
 import {
 	fetchKiloBalance,
 	fetchKiloModelCatalog,
@@ -39,6 +40,7 @@ import {
 	selectKiloOrganization,
 	watchKiloCredentials,
 } from "../src/auth.ts";
+import kiloExtension, { type KiloExtensionApi } from "../src/index.ts";
 
 const UTS_ISSUER = "https://uts.kiloapps.io";
 const CLIENT_ID = "kilo-pi";
@@ -46,6 +48,78 @@ const PROFILE_SCOPE = "kilo-api:profile.read";
 const GATEWAY_SCOPE = "kilo-gateway:inference";
 const GRANT_DIRECTORY = "kilo-grants";
 const temporaryDirectories: string[] = [];
+const restoreTTY: (() => void)[] = [];
+
+function setTTY(stream: NodeJS.ReadStream | NodeJS.WriteStream, value: boolean): void {
+	const original = Object.getOwnPropertyDescriptor(stream, "isTTY");
+	Object.defineProperty(stream, "isTTY", { configurable: true, value });
+	restoreTTY.push(() => {
+		if (original) Object.defineProperty(stream, "isTTY", original);
+		else Reflect.deleteProperty(stream, "isTTY");
+	});
+}
+
+function localDesktop(): void {
+	for (const name of ["KILO_DEVICE_AUTH", "CI", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]) {
+		vi.stubEnv(name, undefined);
+	}
+	vi.stubEnv("DISPLAY", ":0");
+	setTTY(process.stdin, true);
+	setTTY(process.stdout, true);
+}
+
+function callbackUrl(authorize: URL): URL {
+	const url = new URL(authorize.searchParams.get("redirect_uri") ?? "");
+	url.search = new URLSearchParams({
+		code: "synthetic-code",
+		state: authorize.searchParams.get("state") ?? "",
+		iss: UTS_ISSUER,
+	}).toString();
+	return url;
+}
+
+function browse(url: URL, options?: { method?: string; headers?: Record<string, string> }) {
+	const { promise, resolve, reject } = Promise.withResolvers<{
+		status?: number;
+		headers: Record<string, string | string[] | undefined>;
+		html: string;
+	}>();
+	const req = request(url, { signal: AbortSignal.timeout(2000), ...options }, (response) => {
+		let html = "";
+		response.setEncoding("utf8").on("data", (chunk) => {
+			html += chunk;
+		});
+		response.on("end", () => resolve({ status: response.statusCode, headers: response.headers, html }));
+		response.on("error", reject);
+	});
+	req.on("error", reject).end();
+	return promise;
+}
+
+function browserAttempt(signal?: AbortSignal) {
+	const opened = Promise.withResolvers<URL>();
+	const callbacks = loginCallbacks({
+		signal,
+		onAuth: vi.fn(({ url }) => opened.resolve(new URL(url))),
+		onDeviceCode: vi.fn(() => {
+			throw new Error("Browser sign-in unexpectedly requested a device code");
+		}),
+	});
+	const login = loginKilo(callbacks);
+	void login.catch(opened.reject);
+	return { login, authorize: opened.promise, callbacks };
+}
+
+function browserFetch(responses: Response[]) {
+	const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (url) => {
+		if (url === `${UTS_ISSUER}/device_authorization`) return oauthError("invalid_request");
+		const response = responses.shift();
+		if (!response) throw new Error(`Unexpected request: ${url}`);
+		return response;
+	});
+	vi.stubGlobal("fetch", fetchMock);
+	return fetchMock;
+}
 
 function base64urlJson(value: unknown): string {
 	return Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -253,6 +327,7 @@ function readState(directory: string): {
 }
 
 afterEach(() => {
+	for (const restore of restoreTTY.splice(0).reverse()) restore();
 	vi.useRealTimers();
 	vi.unstubAllEnvs();
 	vi.unstubAllGlobals();
@@ -691,7 +766,367 @@ describe("refreshKiloToken", () => {
 	});
 });
 
-describe("loginKilo", () => {
+describe("browser PKCE sign-in", () => {
+	let directory: string;
+	let controller: AbortController;
+
+	beforeEach(() => {
+		localDesktop();
+		vi.stubEnv("KILO_ORG_ID", "configured-team");
+		vi.stubEnv("KILOCODE_ORGANIZATION_ID", undefined);
+		directory = withAuthFile("{}");
+		controller = new AbortController();
+	});
+
+	afterEach(() => controller.abort());
+
+	test("opens a real loopback, uses S256 and matching DPoP, and mints without an org", async () => {
+		const fetchMock = browserFetch([mintResponse(), profileResponse()]);
+		const { login, authorize, callbacks } = browserAttempt(controller.signal);
+		const url = await authorize;
+		const redirect = callbackUrl(url);
+		expect(url.origin + url.pathname).toBe(`${UTS_ISSUER}/authorize`);
+		expect(url.searchParams.get("client_id")).toBe(CLIENT_ID);
+		expect(url.searchParams.get("response_type")).toBe("code");
+		expect(url.searchParams.get("scope")).toBe(`${PROFILE_SCOPE} ${GATEWAY_SCOPE}`);
+		expect(url.searchParams.get("code_challenge_method")).toBe("S256");
+		expect(url.searchParams.has("org")).toBe(false);
+		expect(redirect.hostname).toBe("127.0.0.1");
+		expect(redirect.pathname).toBe("/callback");
+		expect(redirect.port).toMatch(/^[1-9]\d+$/u);
+		expect(fetchMock).not.toHaveBeenCalled();
+
+		const result = await browse(redirect);
+		const credentials = await login;
+		expect(result.status).toBe(200);
+		expect(result.html).toContain("Return to Pi to finish signing in");
+		expect(result.html).not.toContain("synthetic-code");
+		expect(result.headers).toMatchObject({
+			"cache-control": "no-store",
+			"referrer-policy": "no-referrer",
+			"content-security-policy": "default-src 'none'; style-src 'unsafe-inline'",
+		});
+		expect(callbacks.onDeviceCode).not.toHaveBeenCalled();
+		expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([`${UTS_ISSUER}/token`, `${KILO_API_BASE}/api/profile`]);
+		const init = fetchMock.mock.calls[0]?.[1];
+		expect(init?.redirect).toBe("manual");
+		const body = formBody(init);
+		const verifier = body.get("code_verifier") ?? "";
+		expect(Object.fromEntries(body)).toEqual({
+			grant_type: "authorization_code",
+			client_id: CLIENT_ID,
+			code: "synthetic-code",
+			code_verifier: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/u),
+			redirect_uri: url.searchParams.get("redirect_uri"),
+		});
+		expect(url.searchParams.get("state")).toMatch(/^[A-Za-z0-9_-]{43}$/u);
+		expect(url.searchParams.get("state")).not.toBe(verifier);
+		expect(url.searchParams.get("code_challenge")).toBe(createHash("sha256").update(verifier).digest("base64url"));
+
+		const [header, payload, signature] = (new Headers(init?.headers).get("DPoP") ?? "").split(".");
+		const { alg, jwk } = JSON.parse(Buffer.from(header ?? "", "base64url").toString("utf8"));
+		const { crv, kty, x, y } = jwk;
+		expect(alg).toBe("ES256");
+		expect(url.searchParams.get("dpop_jkt")).toBe(
+			createHash("sha256").update(JSON.stringify({ crv, kty, x, y })).digest("base64url"),
+		);
+		expect(
+			verify(
+				"sha256",
+				Buffer.from(`${header}.${payload}`),
+				{ key: createPublicKey({ format: "jwk", key: jwk }), dsaEncoding: "ieee-p1363" },
+				Buffer.from(signature ?? "", "base64url"),
+			),
+		).toBe(true);
+		expect(credentials.refresh).toBe(refresh);
+		await expect(browse(redirect)).rejects.toMatchObject({ code: "ECONNREFUSED" });
+	});
+
+	test("rejects wrong or repeated issuer and state without consuming the callback", async () => {
+		const fetchMock = browserFetch([mintResponse(), profileResponse()]);
+		const { login, authorize } = browserAttempt(controller.signal);
+		const good = callbackUrl(await authorize);
+		for (const [parameter, value] of [
+			["iss", "https://unrelated.example"],
+			["state", "X".repeat(43)],
+		]) {
+			const wrong = new URL(good);
+			wrong.searchParams.set(parameter ?? "", value ?? "");
+			expect((await browse(wrong)).status).toBe(400);
+			const repeated = new URL(good);
+			repeated.searchParams.append(parameter ?? "", good.searchParams.get(parameter ?? "") ?? "");
+			expect((await browse(repeated)).status).toBe(400);
+		}
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect((await browse(good)).status).toBe(200);
+		await expect(login).resolves.toMatchObject({ refresh });
+	});
+
+	test("ignores other paths, incorrect hosts, non-GET and ambiguous parameters", async () => {
+		const fetchMock = browserFetch([mintResponse(), profileResponse()]);
+		const { login, authorize } = browserAttempt(controller.signal);
+		const good = callbackUrl(await authorize);
+		expect((await browse(new URL("/favicon.ico", good))).status).toBe(404);
+		expect((await browse(good, { headers: { Host: `localhost:${good.port}` } })).status).toBe(400);
+		expect((await browse(good, { method: "POST" })).status).toBe(400);
+		for (const [parameter, value] of [
+			["error", "do-not-reflect-this"],
+			["code", "do-not-reflect-this"],
+		]) {
+			const ambiguous = new URL(good);
+			ambiguous.searchParams.append(parameter ?? "", value ?? "");
+			const { status, html } = await browse(ambiguous);
+			expect(status).toBe(400);
+			expect(html).not.toContain("do-not-reflect-this");
+		}
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect((await browse(good)).status).toBe(200);
+		await expect(login).resolves.toMatchObject({ refresh });
+	});
+
+	test("responds to a concurrent duplicate without exchanging the code twice", async () => {
+		const redeeming = Promise.withResolvers<void>();
+		const token = Promise.withResolvers<Response>();
+		const fetchMock = browserFetch([profileResponse()]);
+		fetchMock.mockImplementationOnce(() => {
+			redeeming.resolve();
+			return token.promise;
+		});
+		const { login, authorize } = browserAttempt(controller.signal);
+		const good = callbackUrl(await authorize);
+		const first = browse(good);
+		void first.catch(() => undefined);
+		await redeeming.promise;
+		try {
+			const duplicate = await browse(good);
+			expect(duplicate.status).toBe(200);
+			expect(duplicate.html).toContain("Return to Pi to check your sign-in.");
+			expect(fetchMock).toHaveBeenCalledOnce();
+		} finally {
+			token.resolve(mintResponse());
+		}
+		expect((await first).status).toBe(200);
+		await expect(login).resolves.toMatchObject({ refresh });
+	});
+
+	test("reports issuer denial without a token exchange or device fallback", async () => {
+		const fetchMock = browserFetch([]);
+		const { login, authorize } = browserAttempt(controller.signal);
+		const rejected = expect(login).rejects.toThrow("Authorization denied by user.");
+		const denied = callbackUrl(await authorize);
+		denied.searchParams.delete("code");
+		denied.searchParams.set("error", "access_denied");
+		expect((await browse(denied)).status).toBe(400);
+		await rejected;
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	test("closes the listener on cancellation before callback", async () => {
+		const fetchMock = browserFetch([]);
+		const { login, authorize } = browserAttempt(controller.signal);
+		const url = callbackUrl(await authorize);
+		controller.abort();
+		await expect(login).rejects.toThrow("Login cancelled");
+		await expect(browse(url)).rejects.toMatchObject({ code: "ECONNREFUSED" });
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	test("times out a waiting listener after ten minutes", async () => {
+		vi.useFakeTimers();
+		const fetchMock = browserFetch([]);
+		const { login, authorize } = browserAttempt(controller.signal);
+		const url = callbackUrl(await authorize);
+		const rejected = expect(login).rejects.toThrow("Authentication timed out. Please try again.");
+		await vi.advanceTimersByTimeAsync(600_000);
+		await rejected;
+		await expect(browse(url)).rejects.toMatchObject({ code: "ECONNREFUSED" });
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	test("retries explicit 503 temporarily_unavailable twice with Retry-After and fresh proofs", async () => {
+		vi.useFakeTimers();
+		const firstPost = Promise.withResolvers<void>();
+		const fetchMock = browserFetch([oauthError("temporarily_unavailable", 503), mintResponse(), profileResponse()]);
+		fetchMock.mockImplementationOnce(async () => {
+			firstPost.resolve();
+			return oauthError("temporarily_unavailable", 503, { "Retry-After": "3" });
+		});
+		const { login, authorize } = browserAttempt(controller.signal);
+		const page = browse(callbackUrl(await authorize));
+		void page.catch(() => undefined);
+		await firstPost.promise;
+		await vi.advanceTimersByTimeAsync(2999);
+		expect(fetchMock).toHaveBeenCalledOnce();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		await vi.advanceTimersByTimeAsync(2000);
+		expect((await page).status).toBe(200);
+		await expect(login).resolves.toMatchObject({ refresh });
+		const proofs = fetchMock.mock.calls.slice(0, 3).map(([, init]) => {
+			const payload = new Headers(init?.headers).get("DPoP")?.split(".")[1] ?? "";
+			return JSON.parse(Buffer.from(payload, "base64url").toString("utf8")).jti;
+		});
+		expect(new Set(proofs).size).toBe(3);
+	});
+
+	test.each([
+		[503, "server_error", "1"],
+		[500, "temporarily_unavailable", "1"],
+		[503, "temporarily_unavailable", "45"],
+	])("does not retry HTTP %i with %s and Retry-After %s", async (status, error, retryAfter) => {
+		vi.useFakeTimers();
+		const firstPost = Promise.withResolvers<void>();
+		const fetchMock = browserFetch([mintResponse(), profileResponse()]);
+		fetchMock.mockImplementationOnce(async () => {
+			firstPost.resolve();
+			return oauthError(error, status, { "Retry-After": retryAfter });
+		});
+		const { login, authorize } = browserAttempt(controller.signal);
+		const rejected = expect(login).rejects.toThrow(`HTTP ${status}, ${error}`);
+		void rejected.catch(() => undefined);
+		const page = browse(callbackUrl(await authorize));
+		await firstPost.promise;
+		await vi.advanceTimersByTimeAsync(45_000);
+		expect((await page).status).toBe(400);
+		await rejected;
+		expect(fetchMock).toHaveBeenCalledOnce();
+	});
+
+	test("revokes a refresh delivered with a malformed exchange response even on abort", async () => {
+		const fetchMock = browserFetch([new Response(null, { status: 200 })]);
+		fetchMock.mockImplementationOnce(async () => {
+			controller.abort();
+			return Response.json({ refresh_token: refresh, access_token: "invalid" });
+		});
+		const { login, authorize } = browserAttempt(controller.signal);
+		const rejected = expect(login).rejects.toThrow("Login cancelled");
+		expect((await browse(callbackUrl(await authorize))).status).toBe(400);
+		await rejected;
+
+		const revoke = fetchMock.mock.calls[1];
+		expect(revoke?.[0]).toBe(`${UTS_ISSUER}/revoke`);
+		expect(formBody(revoke?.[1]).get("token")).toBe(refresh);
+		expect(revoke?.[1]?.signal?.aborted).toBe(false);
+		expect(readState(directory).pending).toEqual([]);
+	});
+
+	test("rejects an org-bound mint and revokes its delivered refresh", async () => {
+		const fetchMock = browserFetch([
+			mintResponse({ profile: accessToken(claims({ org: "team" })) }),
+			new Response(null, { status: 200 }),
+		]);
+		const { login, authorize } = browserAttempt(controller.signal);
+		const rejected = expect(login).rejects.toThrow("invalid sign-in response");
+		expect((await browse(callbackUrl(await authorize))).status).toBe(400);
+		await rejected;
+		expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([`${UTS_ISSUER}/token`, `${UTS_ISSUER}/revoke`]);
+		expect(readState(directory).pending).toEqual([]);
+	});
+});
+
+describe("sign-in mode selection", () => {
+	beforeEach(() => localDesktop());
+
+	test.each([
+		["explicit 1", () => vi.stubEnv("KILO_DEVICE_AUTH", "1")],
+		["explicit true", () => vi.stubEnv("KILO_DEVICE_AUTH", "true")],
+		["CI", () => vi.stubEnv("CI", "")],
+		["SSH_CONNECTION", () => vi.stubEnv("SSH_CONNECTION", "1")],
+		["SSH_CLIENT", () => vi.stubEnv("SSH_CLIENT", "1")],
+		["SSH_TTY", () => vi.stubEnv("SSH_TTY", "1")],
+		["piped stdin", () => setTTY(process.stdin, false)],
+		["piped stdout", () => setTTY(process.stdout, false)],
+	])("uses a device code without opening a browser or listener on %s", async (_condition, configure) => {
+		configure();
+		const listen = vi.spyOn(Server.prototype, "listen");
+		vi.useFakeTimers();
+		withAuthFile("{}");
+		const fetchMock = fetchSequence([deviceResponse(), mintResponse(), profileResponse()]);
+		const callbacks = loginCallbacks();
+
+		const login = loginKilo(callbacks);
+		await vi.advanceTimersByTimeAsync(5000);
+
+		await expect(login).resolves.toMatchObject({ refresh });
+		expect(fetchMock.mock.calls[0]?.[0]).toBe(`${UTS_ISSUER}/device_authorization`);
+		expect(callbacks.onDeviceCode).toHaveBeenCalledOnce();
+		expect(callbacks.onAuth).not.toHaveBeenCalled();
+		expect(listen).not.toHaveBeenCalled();
+	});
+
+	test("falls back silently if binding the browser listener fails", async () => {
+		vi.spyOn(Server.prototype, "listen").mockImplementation(() => {
+			throw Object.assign(new Error("loopback is unavailable"), { code: "EADDRNOTAVAIL" });
+		});
+		vi.useFakeTimers();
+		withAuthFile("{}");
+		const fetchMock = fetchSequence([deviceResponse(), mintResponse(), profileResponse()]);
+		const callbacks = loginCallbacks();
+
+		const login = loginKilo(callbacks);
+		await vi.advanceTimersByTimeAsync(5000);
+
+		await expect(login).resolves.toMatchObject({ refresh });
+		expect(fetchMock.mock.calls[0]?.[0]).toBe(`${UTS_ISSUER}/device_authorization`);
+		expect(callbacks.onDeviceCode).toHaveBeenCalledOnce();
+		expect(callbacks.onAuth).not.toHaveBeenCalled();
+	});
+});
+
+describe("Pi catalog handoff", () => {
+	test.each(["outage", "cancelled"])("handles a %s post-login catalog", async (scenario) => {
+		vi.useFakeTimers();
+		vi.stubEnv("KILO_DEVICE_AUTH", "1");
+		vi.stubEnv("KILO_API_KEY", undefined);
+		const directory = withAuthFile("{}");
+		const controller = new AbortController();
+		const fetched = Promise.withResolvers<AbortSignal | null | undefined>();
+		const catalog = Promise.withResolvers<Response>();
+		const fetchMock = fetchSequence([
+			Response.json({ data: [] }),
+			deviceResponse(),
+			mintResponse(),
+			profileResponse(),
+		]);
+		fetchMock
+			.mockImplementationOnce(async (_url, init) => {
+				const signal = init?.signal;
+				signal?.addEventListener("abort", () => catalog.reject(signal.reason), { once: true });
+				fetched.resolve(signal);
+				return catalog.promise;
+			})
+			.mockResolvedValueOnce(new Response(null, { status: 200 }));
+		const registerProvider = vi.fn<KiloExtensionApi["registerProvider"]>();
+		await kiloExtension({ registerProvider, getThinkingLevel: vi.fn(), on: vi.fn(), registerCommand: vi.fn() });
+		const oauth = registerProvider.mock.calls[0]?.[1].oauth;
+		if (!oauth) throw new Error("Missing registered Kilo OAuth provider");
+		const login = oauth.login(loginCallbacks({ signal: controller.signal }));
+		const result =
+			scenario === "outage"
+				? expect(login).resolves.toMatchObject({ refresh })
+				: expect(login).rejects.toThrow("Login cancelled");
+		await vi.advanceTimersByTimeAsync(5000);
+		const signal = await fetched.promise;
+		expect(fetchMock.mock.calls[4]?.[0]).toBe(`${KILO_GATEWAY_BASE}/models`);
+		expect(readState(directory).pending).toEqual([]);
+
+		if (scenario === "cancelled") controller.abort();
+		catalog.resolve(new Response(null, { status: 503 }));
+		await result;
+		expect(signal?.aborted).toBe(scenario === "cancelled");
+		if (scenario === "cancelled") {
+			expect(readState(directory).pending).toEqual([]);
+			expect(fetchMock.mock.calls[5]?.[0]).toBe(`${UTS_ISSUER}/revoke`);
+		} else {
+			expect(readState(directory).pending).toEqual([{ refresh, grantId: sid, since: expect.any(Number) }]);
+			expect(fetchMock).toHaveBeenCalledTimes(5);
+		}
+	});
+});
+
+describe("device-code sign-in", () => {
+	beforeEach(() => vi.stubEnv("KILO_DEVICE_AUTH", "1"));
+
 	test("runs the UTS device grant and records the pending grant", async () => {
 		vi.useFakeTimers();
 		const directory = withAuthFile(JSON.stringify({}));
@@ -712,6 +1147,7 @@ describe("loginKilo", () => {
 		const startBody = formBody(fetchMock.mock.calls[0]?.[1]);
 		expect(startBody.get("client_id")).toBe(CLIENT_ID);
 		expect(startBody.get("scope")).toBe(`${PROFILE_SCOPE} ${GATEWAY_SCOPE}`);
+		expect(startBody.has("org")).toBe(false);
 		const tokenBody = formBody(fetchMock.mock.calls[1]?.[1]);
 		expect(tokenBody.get("grant_type")).toBe("urn:ietf:params:oauth:grant-type:device_code");
 		expect(tokenBody.get("device_code")).toBe("device-code");
@@ -725,14 +1161,10 @@ describe("loginKilo", () => {
 			intervalSeconds: 5,
 			expiresInSeconds: 600,
 		});
-		expect(onAuth).toHaveBeenCalledWith({
-			url: `${UTS_ISSUER}/device`,
-			instructions: "Enter code: CSHK-LBNC",
-		});
+		expect(onAuth).not.toHaveBeenCalled();
 		expect(onProgress.mock.calls).toEqual([
 			["Starting Kilo sign-in..."],
 			["Waiting for browser authorization..."],
-			["Login successful!"],
 			["Fetching Kilo profile..."],
 		]);
 		expect(credentials).toMatchObject({ refresh });
@@ -1029,6 +1461,105 @@ describe("loginKilo", () => {
 		const rejection = expect(promise).rejects.toThrow("Login cancelled");
 		controller.abort();
 		await rejection;
+	});
+
+	test("propagates profile cancellation and revokes before handing off", async () => {
+		vi.useFakeTimers();
+		const directory = withAuthFile("{}");
+		const controller = new AbortController();
+		const observed = Promise.withResolvers<AbortSignal | null | undefined>();
+		const profile = Promise.withResolvers<Response>();
+		const fetchMock = fetchSequence([deviceResponse(), mintResponse()]);
+		fetchMock
+			.mockImplementationOnce(async (_url, init) => {
+				const signal = init?.signal;
+				signal?.addEventListener("abort", () => profile.reject(signal.reason), { once: true });
+				observed.resolve(signal);
+				return profile.promise;
+			})
+			.mockResolvedValueOnce(new Response(null, { status: 200 }));
+		const onSelect = vi.fn();
+		const prepare = vi.fn();
+		const login = loginKilo(loginCallbacks({ signal: controller.signal, onSelect }), prepare);
+		const rejected = expect(login).rejects.toThrow("Login cancelled");
+		await vi.advanceTimersByTimeAsync(5000);
+
+		const signal = await observed.promise;
+		controller.abort();
+		profile.resolve(profileResponse());
+		await rejected;
+		expect(signal?.aborted).toBe(true);
+		expect(onSelect).not.toHaveBeenCalled();
+		expect(prepare).not.toHaveBeenCalled();
+		const revoke = fetchMock.mock.calls[3];
+		expect(revoke?.[0]).toBe(`${UTS_ISSUER}/revoke`);
+		expect(revoke?.[1]?.signal?.aborted).toBe(false);
+		expect(formBody(revoke?.[1]).get("token")).toBe(refresh);
+		expect(readState(directory).pending).toEqual([]);
+	});
+
+	test("cancels a picker that has not answered and revokes the grant", async () => {
+		vi.useFakeTimers();
+		const directory = withAuthFile("{}");
+		const controller = new AbortController();
+		const picked = Promise.withResolvers<string>();
+		const picking = Promise.withResolvers<void>();
+		const onSelect = vi.fn(() => {
+			picking.resolve();
+			return picked.promise;
+		});
+		const fetchMock = fetchSequence([
+			deviceResponse(),
+			mintResponse(),
+			Response.json({ organizations: [{ id: "team", name: "Team" }] }),
+			new Response(null, { status: 200 }),
+		]);
+		const login = loginKilo(loginCallbacks({ signal: controller.signal, onSelect }));
+		const rejected = expect(login).rejects.toThrow("Login cancelled");
+		await vi.advanceTimersByTimeAsync(5000);
+		await picking.promise;
+		controller.abort();
+
+		await rejected;
+		expect(fetchMock.mock.calls[3]?.[0]).toBe(`${UTS_ISSUER}/revoke`);
+		expect(readState(directory).pending).toEqual([]);
+	});
+
+	test("revokes when the picker returns a choice that was not offered", async () => {
+		vi.useFakeTimers();
+		const directory = withAuthFile("{}");
+		const fetchMock = fetchSequence([
+			deviceResponse(),
+			mintResponse(),
+			Response.json({ organizations: [{ id: "team", name: "Team" }] }),
+			new Response(null, { status: 200 }),
+		]);
+		const login = loginKilo(loginCallbacks({ onSelect: vi.fn().mockResolvedValue("not-offered") }));
+		const rejected = expect(login).rejects.toThrow("Pi selected an unknown Kilo account.");
+		await vi.advanceTimersByTimeAsync(5000);
+
+		await rejected;
+		expect(fetchMock.mock.calls[3]?.[0]).toBe(`${UTS_ISSUER}/revoke`);
+		expect(readState(directory).pending).toEqual([]);
+	});
+
+	test("does not record a grant before preparing the handoff", async () => {
+		vi.useFakeTimers();
+		const directory = withAuthFile("{}");
+		const preparing = Promise.withResolvers<void>();
+		const prepared = Promise.withResolvers<void>();
+		fetchSequence([deviceResponse(), mintResponse(), profileResponse()]);
+		const login = loginKilo(loginCallbacks(), () => {
+			preparing.resolve();
+			return prepared.promise;
+		});
+		await vi.advanceTimersByTimeAsync(5000);
+		await preparing.promise;
+
+		expect(readState(directory).pending).toEqual([]);
+		prepared.resolve();
+		await expect(login).resolves.toMatchObject({ refresh });
+		expect(readState(directory).pending).toEqual([{ refresh, grantId: sid, since: expect.any(Number) }]);
 	});
 
 	test("revokes a grant that the organization picker abandoned", async () => {
@@ -1686,6 +2217,7 @@ describe("selectKiloOrganization", () => {
 				Authorization: "Bearer access-token",
 				"Content-Type": "application/json",
 			},
+			signal: expect.any(AbortSignal),
 		});
 		expect(onProgress).toHaveBeenCalledWith("Fetching Kilo profile...");
 	});
@@ -1768,16 +2300,24 @@ describe("selectKiloOrganization", () => {
 		});
 	});
 
-	test.each([undefined, "personal"])("returns undefined for cancel or personal: %j", async (selected) => {
+	test("returns undefined for the personal account", async () => {
 		vi.stubGlobal(
 			"fetch",
 			vi
 				.fn<typeof fetch>()
 				.mockResolvedValue(new Response(JSON.stringify({ organizations: [{ id: "org-1", name: "Org 1" }] }))),
 		);
-		const onSelect = vi.fn().mockResolvedValue(selected);
+		const onSelect = vi.fn().mockResolvedValue("personal");
 
 		await expect(selectKiloOrganization("token", { onSelect })).resolves.toBeUndefined();
+	});
+
+	test("treats a dismissed account picker as cancellation, not personal selection", async () => {
+		fetchSequence([Response.json({ organizations: [{ id: "org-1", name: "Org 1" }] })]);
+
+		await expect(
+			selectKiloOrganization("token", { onSelect: vi.fn().mockResolvedValue(undefined) }),
+		).rejects.toThrow("Login cancelled");
 	});
 
 	test("returns the selected organization ID", async () => {

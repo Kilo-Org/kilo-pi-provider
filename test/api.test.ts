@@ -162,6 +162,7 @@ describe("fetchKiloProfile", () => {
 				Authorization: "Bearer access-token",
 				"Content-Type": "application/json",
 			},
+			signal: expect.any(AbortSignal),
 		});
 	});
 
@@ -176,6 +177,16 @@ describe("fetchKiloProfile", () => {
 		);
 
 		await expect(fetchKiloProfile("access-token")).resolves.toEqual(profile);
+	});
+
+	test.each([
+		{ organizations: {} },
+		{ organizations: [{ id: "", name: "Team" }] },
+		{ organizations: [{ id: "team", role: 42, name: "Team" }] },
+	])("rejects malformed organization choices: %j", async (profile) => {
+		vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json(profile)));
+
+		await expect(fetchKiloProfile("access-token")).rejects.toThrow();
 	});
 
 	test("throws the exact error for a non-OK response", async () => {

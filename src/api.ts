@@ -19,6 +19,7 @@ export const KILO_GATEWAY_BASE = resolveGatewayBase();
 const KILO_PROFILE_ENDPOINT = `${KILO_API_BASE}/api/profile`;
 export const KILO_ORG_HEADER = "X-KiloCode-OrganizationId";
 const MODELS_FETCH_TIMEOUT_MS = 10_000;
+const PROFILE_FETCH_TIMEOUT_MS = 10_000;
 const USAGE_FETCH_TIMEOUT_MS = 10_000;
 
 /** Which credential the tokens came from; an API key may read organization-scoped profile data. */
@@ -44,6 +45,7 @@ export function withOrganizationHeader(
 export interface KiloModelCatalogRequest {
 	token?: string;
 	organizationId?: string;
+	signal?: AbortSignal;
 }
 
 export async function fetchKiloModelCatalog(request: KiloModelCatalogRequest = {}): Promise<OpenRouterModel[]> {
@@ -59,9 +61,10 @@ export async function fetchKiloModelCatalog(request: KiloModelCatalogRequest = {
 	// with that organization's catalog after a membership check, so one endpoint serves both.
 	const modelsUrl = `${KILO_GATEWAY_BASE}/models`;
 
+	const timeout = AbortSignal.timeout(MODELS_FETCH_TIMEOUT_MS);
 	const response = await fetch(modelsUrl, {
 		headers: withOrganizationHeader(headers, organizationId),
-		signal: AbortSignal.timeout(MODELS_FETCH_TIMEOUT_MS),
+		signal: request.signal ? AbortSignal.any([request.signal, timeout]) : timeout,
 	});
 
 	if (!response.ok) {
@@ -76,32 +79,34 @@ export async function fetchKiloModelCatalog(request: KiloModelCatalogRequest = {
 	return json.data;
 }
 
-export interface KiloOrganization {
-	id: string;
-	name: string;
-	role?: string;
-}
+const KiloProfile = Type.Object({
+	organizations: Type.Optional(
+		Type.Array(
+			Type.Object({
+				id: Type.String({ minLength: 1 }),
+				name: Type.String({ minLength: 1 }),
+				role: Type.Optional(Type.String()),
+			}),
+		),
+	),
+});
+export type KiloProfile = Type.Static<typeof KiloProfile>;
 
-export interface KiloProfile {
-	user?: { email?: string; name?: string };
-	email?: string;
-	name?: string;
-	organizations?: KiloOrganization[];
-}
-
-export async function fetchKiloProfile(token: string): Promise<KiloProfile> {
+export async function fetchKiloProfile(token: string, signal?: AbortSignal): Promise<KiloProfile> {
+	const timeout = AbortSignal.timeout(PROFILE_FETCH_TIMEOUT_MS);
 	const response = await fetch(KILO_PROFILE_ENDPOINT, {
 		headers: {
 			Authorization: `Bearer ${token}`,
 			"Content-Type": "application/json",
 		},
+		signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
 	});
 
 	if (!response.ok) {
 		throw new Error(`Failed to fetch Kilo profile: ${response.status}`);
 	}
 
-	return (await response.json()) as KiloProfile;
+	return Value.Decode(KiloProfile, await response.json());
 }
 
 interface KiloBalance {
@@ -168,9 +173,8 @@ export async function fetchKiloUsageEntriesResult(
 	period: KiloUsageFetchPeriod,
 	options: KiloUsageRequestOptions = {},
 ): Promise<KiloUsageResult> {
-	// An API key keeps the organization view it always had. A UTS device-grant credential is
-	// personal (UTS binds an organization only at browser authorization), so its reads stay
-	// personal and the UI says so.
+	// An API key keeps its organization view. Both Pi sign-in flows request an unbound grant,
+	// so UTS usage reads stay personal even when the gateway uses an organization.
 	const organizationView = access.kind === "api-key" ? access.organizationId : undefined;
 	const query = new URLSearchParams({ period, viewType: organizationView ?? "personal" });
 	if (options.groupByModel) query.set("groupByModel", "true");

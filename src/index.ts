@@ -2,7 +2,7 @@
  * Kilo Provider Extension
  *
  * Provides access to 300+ AI models via the Kilo Gateway (OpenRouter-compatible).
- * Uses device code flow for browser-based authentication.
+ * Signs in through the browser or uses a device code in remote terminals.
  *
  * Usage:
  *   pi install git:github.com/Kilo-Org/kilo-pi-provider
@@ -247,21 +247,25 @@ export default async function (pi: KiloExtensionApi) {
 	function makeOAuthConfig() {
 		return {
 			name: "Kilo",
-			login: async (callbacks: OAuthLoginCallbacks) => {
-				const cred = await loginKilo(callbacks);
-				// Cache full models so modifyModels can use them during the
-				// modelRegistry.refresh() that runs right after login returns.
-				try {
-					const organizationId = getEffectiveOrganizationId(cred);
-					cachedAllModels = await fetchKiloModels({ token: cred.access, organizationId });
-				} catch (error) {
-					console.warn(
-						"[kilo] Failed to fetch models after login:",
-						error instanceof Error ? error.message : error,
-					);
-				}
-				return cred;
-			},
+			login: (callbacks: OAuthLoginCallbacks) =>
+				loginKilo(callbacks, async (cred) => {
+					// Pi refreshes its model registry immediately after login returns.
+					try {
+						const models = await fetchKiloModels({
+							token: cred.access,
+							organizationId: getEffectiveOrganizationId(cred),
+							signal: callbacks.signal,
+						});
+						callbacks.signal?.throwIfAborted();
+						cachedAllModels = models;
+					} catch (error) {
+						if (callbacks.signal?.aborted) throw error;
+						console.warn(
+							"[kilo] Failed to fetch models after login:",
+							error instanceof Error ? error.message : error,
+						);
+					}
+				}),
 			refreshToken: refreshKiloToken,
 			getApiKey: kiloApiKey,
 			// Called by modelRegistry.refresh() when credentials exist.

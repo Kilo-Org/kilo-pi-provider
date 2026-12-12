@@ -1,4 +1,4 @@
-import { createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, type KeyObject, randomUUID, sign } from "node:crypto";
 import {
 	chmodSync,
 	existsSync,
@@ -16,12 +16,13 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import Type from "typebox";
 import Value from "typebox/value";
 import { fetchKiloProfile, type KiloAccess, type KiloProfile } from "./api.ts";
+import { runLoopbackLogin } from "./loopback.ts";
 
 export type { KiloAccess } from "./api.ts";
 
 /** The UTS issuer that signs in every Kilo client. */
 const UTS_ISSUER = "https://uts.kiloapps.io";
-/** The dedicated first-party public client UTS registers for Pi: device grant and DPoP. */
+/** The dedicated first-party public client UTS registers for Pi's DPoP-bound grants. */
 const UTS_CLIENT_ID = "kilo-pi";
 const PROFILE_SCOPE = "kilo-api:profile.read";
 const GATEWAY_SCOPE = "kilo-gateway:inference";
@@ -33,11 +34,12 @@ const DEFAULT_POLL_INTERVAL_MS = 5000;
 const SLOW_DOWN_MS = 5000;
 const MAX_BACKOFF_MS = 60_000;
 const HTTP_TIMEOUT_MS = 10_000;
+const REDEMPTION_WINDOW_MS = 45_000;
 const ACCESS_VALIDITY_MARGIN_MS = 60_000;
 const MAX_TRANSIENT_RETRIES = 2;
 const REFRESH_TOKEN_PATTERN = "^kilo_rt_[A-Za-z0-9_-]{65}$";
 const DEVICE_KEY_PATTERN = "^[A-Za-z0-9_-]+$";
-/** A login's grant is abandoned only after the device code and commit window have passed. */
+/** A login's grant is abandoned only after the sign-in and commit window have passed. */
 const GRANT_PENDING_GRACE_MS = 15 * 60_000;
 /** A grant this process issued is abandoned sooner: Pi commits right after login returns. */
 const LOCAL_PENDING_GRACE_MS = 60_000;
@@ -377,15 +379,18 @@ export function createDeviceKey(): string {
 	return privateKey.export({ type: "pkcs8", format: "der" }).toString("base64url");
 }
 
-/** A DPoP proof for one POST to `url`, signed with the device key. */
-export function dpopProof(key: string, url: string): string {
-	const privateKey = devicePrivateKey(key);
-	let jwk: Type.Static<typeof PublicJwk>;
+function publicDeviceJwk(privateKey: KeyObject): Type.Static<typeof PublicJwk> {
 	try {
-		jwk = Value.Decode(PublicJwk, createPublicKey(privateKey).export({ format: "jwk" }));
+		return Value.Decode(PublicJwk, createPublicKey(privateKey).export({ format: "jwk" }));
 	} catch {
 		throw invalidCredential();
 	}
+}
+
+/** A DPoP proof for one POST to `url`, signed with the device key. */
+export function dpopProof(key: string, url: string): string {
+	const privateKey = devicePrivateKey(key);
+	const jwk = publicDeviceJwk(privateKey);
 	const input = `${base64urlJson({ typ: "dpop+jwt", alg: "ES256", jwk })}.${base64urlJson({
 		htu: url,
 		htm: "POST",
@@ -403,21 +408,18 @@ export function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> 
 		return promise;
 	}
 	const timeout = setTimeout(resolve, ms);
-	signal?.addEventListener(
-		"abort",
-		() => {
-			clearTimeout(timeout);
-			reject(new Error("Login cancelled"));
-		},
-		{ once: true },
-	);
-	return promise;
+	const abort = () => {
+		clearTimeout(timeout);
+		reject(new Error("Login cancelled"));
+	};
+	signal?.addEventListener("abort", abort, { once: true });
+	return promise.finally(() => signal?.removeEventListener("abort", abort));
 }
 
 function retryAfterMs(value: string | null): number {
 	if (!value) return 0;
-	const seconds = Number(value);
-	return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 0;
+	const milliseconds = /^\d+$/u.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+	return Number.isNaN(milliseconds) ? 0 : Math.max(0, milliseconds);
 }
 
 async function readErrorCode(response: Response): Promise<string | undefined> {
@@ -477,12 +479,15 @@ async function withTransientRetry<T>(run: () => Promise<T>, signal?: AbortSignal
 async function requestTokens(body: URLSearchParams, key: string, signal?: AbortSignal): Promise<TokenResponse> {
 	const response = await postForm("/token", body, key, signal);
 	if (!response.ok) {
-		const code = await readErrorCode(response);
+		const payload: unknown = await response.json().catch(() => undefined);
+		const code = Value.Check(OAuthFailure, payload) ? payload.error : undefined;
+		const refreshToken = refreshTokenOf(payload);
 		throw new KiloAuthError(failureMessage(response.status, code), {
 			status: response.status,
 			code,
 			retryAfterMs: retryAfterMs(response.headers.get("Retry-After")),
-			retryable: code === "temporarily_unavailable" || response.status >= 500,
+			retryable: refreshToken === undefined && (code === "temporarily_unavailable" || response.status >= 500),
+			refreshToken,
 		});
 	}
 	let payload: unknown;
@@ -563,6 +568,8 @@ function selectTokens(response: TokenResponse, refresh: string): MintedAccess {
 		gatewayClaims.aud === GATEWAY_AUDIENCE &&
 		profileClaims.scope === PROFILE_SCOPE &&
 		gatewayClaims.scope === GATEWAY_SCOPE &&
+		!("org" in profileClaims) &&
+		!("org" in gatewayClaims) &&
 		profileClaims.sub === gatewayClaims.sub &&
 		profileClaims.sid === gatewayClaims.sid &&
 		refreshGrantId(refresh) === profileClaims.sid;
@@ -605,7 +612,7 @@ async function revokeGrant(refresh: string, signal?: AbortSignal): Promise<void>
 const locallyIssuedGrantIds = new Set<string>();
 
 /** Records a minted grant as pending until Pi commits it to auth.json. */
-async function recordNewGrant(refresh: string): Promise<void> {
+function recordNewGrant(refresh: string): void {
 	const grantId = refreshGrantId(refresh);
 	if (grantId === undefined) throw invalidResponse();
 	locallyIssuedGrantIds.add(grantId);
@@ -869,15 +876,11 @@ async function startDeviceAuthorization(signal?: AbortSignal): Promise<DeviceAut
 	}, signal);
 }
 
-interface CompletedLogin extends MintedAccess {
-	refresh: string;
-}
-
 async function pollDeviceAuthorization(
 	device: DeviceAuthorization,
 	key: string,
-	callbacks: OAuthLoginCallbacks,
-): Promise<CompletedLogin> {
+	signal?: AbortSignal,
+): Promise<TokenResponse> {
 	const deadline = Date.now() + device.expires_in * 1000;
 	let interval = (device.interval ?? DEFAULT_POLL_INTERVAL_MS / 1000) * 1000;
 	let backoff = interval;
@@ -889,21 +892,16 @@ async function pollDeviceAuthorization(
 	});
 
 	for (;;) {
-		if (callbacks.signal?.aborted) throw new Error("Login cancelled");
+		if (signal?.aborted) throw new Error("Login cancelled");
 		if (Date.now() + delay >= deadline) {
 			throw new KiloAuthError("Authentication timed out. Please try again.", { retryable: true });
 		}
-		await abortableSleep(delay, callbacks.signal);
+		await abortableSleep(delay, signal);
 
-		let response: TokenResponse;
 		try {
-			response = await requestTokens(body, key, callbacks.signal);
+			return await requestTokens(body, key, signal);
 		} catch (error) {
-			if (!(error instanceof KiloAuthError)) throw error;
-			if (callbacks.signal?.aborted) throw new Error("Login cancelled");
-			if (error.refreshToken !== undefined) {
-				await discardGrant(error.refreshToken);
-			}
+			if (!(error instanceof KiloAuthError) || error.refreshToken !== undefined || signal?.aborted) throw error;
 			if (error.code === "authorization_pending") {
 				backoff = interval;
 				delay = interval;
@@ -928,33 +926,12 @@ async function pollDeviceAuthorization(
 			}
 			throw error;
 		}
-
-		const refresh = response.refresh_token;
-		if (refresh === undefined) {
-			throw new KiloAuthError("Kilo did not issue a refresh grant. Please try again.");
-		}
-		if (response.refresh_token_expires_in === undefined) {
-			// The grant is live even though its lifetime is missing: do not leak it.
-			await discardGrant(refresh);
-			throw new KiloAuthError("Kilo did not issue a refresh grant. Please try again.");
-		}
-		try {
-			return { refresh, ...selectTokens(response, refresh) };
-		} catch (error) {
-			// The refresh token is valid even when a signed access token is not: do not leak the grant.
-			await discardGrant(refresh);
-			throw error;
-		}
 	}
 }
 
-export async function loginKilo(callbacks: OAuthLoginCallbacks): Promise<KiloCredentials> {
-	callbacks.onProgress?.("Starting Kilo sign-in...");
+async function loginWithDeviceCode(key: string, callbacks: OAuthLoginCallbacks): Promise<TokenResponse> {
 	const device = await startDeviceAuthorization(callbacks.signal);
-	callbacks.onAuth({
-		url: device.verification_uri,
-		instructions: `Enter code: ${device.user_code}`,
-	});
+	if (callbacks.signal?.aborted) throw new Error("Login cancelled");
 	callbacks.onDeviceCode({
 		userCode: device.user_code,
 		verificationUri: device.verification_uri,
@@ -962,11 +939,102 @@ export async function loginKilo(callbacks: OAuthLoginCallbacks): Promise<KiloCre
 		expiresInSeconds: device.expires_in,
 	});
 	callbacks.onProgress?.("Waiting for browser authorization...");
-	const key = createDeviceKey();
-	let minted: CompletedLogin | undefined;
+	return pollDeviceAuthorization(device, key, callbacks.signal);
+}
+
+function useDeviceCode(): boolean {
+	const env = process.env;
+	return (
+		env.KILO_DEVICE_AUTH === "1" ||
+		env.KILO_DEVICE_AUTH?.toLowerCase() === "true" ||
+		env.CI !== undefined ||
+		!process.stdin.isTTY ||
+		!process.stdout.isTTY ||
+		env.SSH_CONNECTION !== undefined ||
+		env.SSH_CLIENT !== undefined ||
+		env.SSH_TTY !== undefined ||
+		(process.platform === "linux" && !env.DISPLAY && !env.WAYLAND_DISPLAY)
+	);
+}
+
+async function redeemCode(
+	code: string,
+	redirectUri: string,
+	verifier: string,
+	key: string,
+	signal?: AbortSignal,
+): Promise<TokenResponse> {
+	const deadline = Date.now() + REDEMPTION_WINDOW_MS;
+	const timeout = new AbortController();
+	const timer = setTimeout(() => timeout.abort(temporarilyUnavailable()), REDEMPTION_WINDOW_MS);
+	const redemptionSignal = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
+	const body = new URLSearchParams({
+		grant_type: "authorization_code",
+		client_id: UTS_CLIENT_ID,
+		code,
+		redirect_uri: redirectUri,
+		code_verifier: verifier,
+	});
 	try {
-		minted = await pollDeviceAuthorization(device, key, callbacks);
-		callbacks.onProgress?.("Login successful!");
+		for (let retries = 0; ; retries += 1) {
+			redemptionSignal.throwIfAborted();
+			try {
+				return await requestTokens(body, key, redemptionSignal);
+			} catch (error) {
+				if (
+					!(error instanceof KiloAuthError) ||
+					error.status !== 503 ||
+					error.code !== "temporarily_unavailable" ||
+					error.refreshToken !== undefined ||
+					retries === MAX_TRANSIENT_RETRIES
+				) {
+					throw error;
+				}
+				const delay = Math.max(1000 * (retries + 1), error.retryAfterMs);
+				if (delay >= deadline - Date.now()) throw error;
+				await abortableSleep(delay, redemptionSignal);
+			}
+		}
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+export async function loginKilo(
+	callbacks: OAuthLoginCallbacks,
+	prepare?: (credentials: KiloCredentials) => Promise<void>,
+): Promise<KiloCredentials> {
+	const { signal } = callbacks;
+	let refresh: string | undefined;
+	const acceptMint = (response: TokenResponse) => {
+		refresh = response.refresh_token;
+		if (signal?.aborted) throw new Error("Login cancelled");
+		if (refresh === undefined || response.refresh_token_expires_in === undefined) {
+			throw new KiloAuthError("Kilo did not issue a refresh grant. Please try again.");
+		}
+		return { refresh, ...selectTokens(response, refresh) };
+	};
+	try {
+		if (signal?.aborted) throw new Error("Login cancelled");
+		callbacks.onProgress?.("Starting Kilo sign-in...");
+		const key = createDeviceKey();
+		let minted: (MintedAccess & { refresh: string }) | undefined;
+		if (!useDeviceCode()) {
+			const { crv, kty, x, y } = publicDeviceJwk(devicePrivateKey(key));
+			const browser = await runLoopbackLogin(
+				UTS_ISSUER,
+				{
+					client_id: UTS_CLIENT_ID,
+					scope: GRANT_SCOPES,
+					dpop_jkt: createHash("sha256").update(JSON.stringify({ crv, kty, x, y })).digest("base64url"),
+				},
+				callbacks,
+				async (code, redirectUri, verifier) => acceptMint(await redeemCode(code, redirectUri, verifier, key, signal)),
+			);
+			if (browser.kind === "completed") minted = browser.result;
+		}
+		if (signal?.aborted) throw new Error("Login cancelled");
+		minted ??= acceptMint(await loginWithDeviceCode(key, callbacks));
 		const organizationId = await selectKiloOrganization(minted.profileToken, callbacks);
 		const credentials: KiloCredentials = {
 			refresh: minted.refresh,
@@ -976,10 +1044,15 @@ export async function loginKilo(callbacks: OAuthLoginCallbacks): Promise<KiloCre
 			expires: minted.expires,
 			...(organizationId ? { accountId: organizationId } : {}),
 		};
-		await recordNewGrant(credentials.refresh);
+		if (signal?.aborted) throw new Error("Login cancelled");
+		await prepare?.(credentials);
+		if (signal?.aborted) throw new Error("Login cancelled");
+		recordNewGrant(credentials.refresh);
 		return credentials;
 	} catch (error) {
-		if (minted) await discardGrant(minted.refresh);
+		refresh ??= error instanceof KiloAuthError ? error.refreshToken : undefined;
+		if (refresh !== undefined) await discardGrant(refresh);
+		if (signal?.aborted) throw new Error("Login cancelled");
 		throw error;
 	}
 }
@@ -1117,13 +1190,15 @@ export async function getKiloAccess(signal?: AbortSignal): Promise<KiloAccess | 
 
 export async function selectKiloOrganization(
 	token: string,
-	callbacks: Partial<Pick<OAuthLoginCallbacks, "onProgress" | "onSelect">>,
+	{ onProgress, onSelect, signal }: Partial<Pick<OAuthLoginCallbacks, "onProgress" | "onSelect" | "signal">>,
 ): Promise<string | undefined> {
+	if (signal?.aborted) throw new Error("Login cancelled");
+	onProgress?.("Fetching Kilo profile...");
 	let profile: KiloProfile;
 	try {
-		callbacks.onProgress?.("Fetching Kilo profile...");
-		profile = await fetchKiloProfile(token);
+		profile = await fetchKiloProfile(token, signal);
 	} catch (error) {
+		if (signal?.aborted) throw new Error("Login cancelled");
 		console.warn(
 			"[kilo] Failed to fetch profile for organization selection:",
 			error instanceof Error ? error.message : error,
@@ -1131,26 +1206,34 @@ export async function selectKiloOrganization(
 		return getEnvOrganizationId();
 	}
 
+	if (signal?.aborted) throw new Error("Login cancelled");
 	const organizations = profile.organizations ?? [];
 	const envOrganizationId = getEnvOrganizationId();
 	if (envOrganizationId && organizations.some((org) => org.id === envOrganizationId)) {
 		return envOrganizationId;
 	}
-	if (!callbacks.onSelect || organizations.length === 0) {
+	if (!onSelect || organizations.length === 0) {
 		return envOrganizationId;
 	}
 
-	const selected = await callbacks.onSelect({
-		message: "Select Kilo account",
-		options: [
-			{ id: "personal", label: "Personal Account" },
-			...organizations.map((org) => ({
-				id: org.id,
-				label: `${org.name}${org.role ? ` (${org.role})` : ""}`,
-			})),
-		],
-	});
-
-	if (!selected || selected === "personal") return undefined;
-	return selected;
+	const options = [
+		{ id: "personal", label: "Personal Account" },
+		...organizations.map((org) => ({
+			id: org.id,
+			label: `${org.name}${org.role ? ` (${org.role})` : ""}`,
+		})),
+	];
+	const cancelled = Promise.withResolvers<never>();
+	const abort = () => cancelled.reject(new Error("Login cancelled"));
+	signal?.addEventListener("abort", abort, { once: true });
+	try {
+		const selection = Promise.resolve().then(() => onSelect({ message: "Select Kilo account", options }));
+		const selected = await Promise.race([selection, cancelled.promise]);
+		if (signal?.aborted || selected === undefined) throw new Error("Login cancelled");
+		if (selected === "personal") return undefined;
+		if (!organizations.some((org) => org.id === selected)) throw new Error("Pi selected an unknown Kilo account.");
+		return selected;
+	} finally {
+		signal?.removeEventListener("abort", abort);
+	}
 }
