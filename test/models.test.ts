@@ -150,6 +150,19 @@ describe("mergeKiloCatalogModels", () => {
 			"X-KiloCode-OrganizationId": "organization-id",
 		});
 	});
+
+	test("applies the selected organization to registered models when the catalog is empty", () => {
+		const orgModel = { ...kiloTemplate, headers: { "X-KiloCode-OrganizationId": "old-team", "X-Keep": "1" } };
+
+		expect(mergeKiloCatalogModels([orgModel, otherProviderModel], [], "new-team")).toEqual([
+			{ ...kiloTemplate, headers: { "X-KiloCode-OrganizationId": "new-team", "X-Keep": "1" } },
+			otherProviderModel,
+		]);
+		expect(mergeKiloCatalogModels([orgModel, otherProviderModel], [], undefined)).toEqual([
+			{ ...kiloTemplate, headers: { "X-Keep": "1" } },
+			otherProviderModel,
+		]);
+	});
 });
 
 describe("mapOpenRouterModel", () => {

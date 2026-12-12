@@ -39,19 +39,21 @@ Start Pi as usual:
 pi
 ```
 
-Free models are available immediately. To access all models, sign in with your [Kilo](https://kilo.ai) account:
+Free models are available immediately. To access all models, run this command in an interactive Pi session and sign in with your [Kilo](https://kilo.ai) account:
 
 ```text
 /login kilo
 ```
 
-This opens your browser for device authorization. Sign-in uses Kilo's UTS OAuth service, which issues short-lived access tokens for the Kilo API and the AI gateway and keeps a revocable refresh grant. A sign-in stored by an earlier version is not reused; run `/login kilo` once after upgrading. When your account belongs to organizations, Pi lets you choose which Kilo account to use.
+On a local desktop, Pi opens your browser for sign-in. Over SSH or on headless Linux, Pi displays a verification URL and device code instead. To force device-code sign-in, start Pi with `KILO_DEVICE_AUTH=1 pi`. Non-interactive Pi sessions do not run `/login` commands.
+
+Sign-in uses Kilo's UTS OAuth service, which issues short-lived access tokens for the Kilo API and the AI gateway and keeps a revocable refresh grant. A sign-in stored by an earlier version is not reused; run `/login kilo` once after upgrading. When your account belongs to organizations, Pi lets you choose which Kilo account to use after sign-in.
 
 You can also set `KILO_API_KEY` directly instead of using the login flow. Set `KILO_ORG_ID` or `KILOCODE_ORGANIZATION_ID` to bill and filter models for an organization account.
 
 ### Usage popup
 
-Run `/kilo-usage` in the interactive TUI after signing in to inspect your personal usage. It makes one on-demand yearly grouped request—there is no polling—and summarizes UTC day, week, month, and calendar-year periods. A selected organization still bills and filters models; usage reads stay personal because a device sign-in grants no organization-bound profile access.
+Run `/kilo-usage` in the interactive TUI after signing in to inspect your personal usage. It makes one on-demand yearly grouped request—there is no polling—and summarizes UTC day, week, month, and calendar-year periods. The selected organization controls model access and billing, but usage reads stay personal.
 
 The **Usage** tab shows USD spend plus input, output, cache-read, and cache-write tokens. Press `Tab`, `Shift+Tab`, or the arrow keys to switch to **Models**, which aggregates the current UTC year by model. Press `Esc` or `Ctrl+C` to close the popup.
 
