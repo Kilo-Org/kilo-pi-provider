@@ -1024,10 +1024,13 @@ function recoverCancelledCode(
 	entry.promise = (async () => {
 		for (let attempt = attemptsUsed; attempt <= MAX_TRANSIENT_RETRIES && retryAt < deadline; attempt += 1) {
 			const { promise, resolve } = Promise.withResolvers<void>();
-			activeTimer = setTimeout(() => {
-				activeTimer = undefined;
-				resolve();
-			}, Math.max(0, retryAt - Date.now()));
+			activeTimer = setTimeout(
+				() => {
+					activeTimer = undefined;
+					resolve();
+				},
+				Math.max(0, retryAt - Date.now()),
+			);
 			if (!retained) activeTimer.unref?.();
 			await promise;
 			const remaining = deadline - Date.now();
