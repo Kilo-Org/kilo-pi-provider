@@ -247,17 +247,15 @@ export default async function (pi: KiloExtensionApi) {
 	function makeOAuthConfig() {
 		return {
 			name: "Kilo",
-			login: (callbacks: OAuthLoginCallbacks) =>
-				loginKilo(callbacks, async (cred) => {
-					// Pi refreshes its model registry immediately after login returns.
+			login: async (callbacks: OAuthLoginCallbacks) => {
+				let catalog: KiloChatModelConfig[] = [];
+				const credentials = await loginKilo(callbacks, async (cred) => {
 					try {
-						const models = await fetchKiloModels({
+						catalog = await fetchKiloModels({
 							token: cred.access,
 							organizationId: getEffectiveOrganizationId(cred),
 							signal: callbacks.signal,
 						});
-						callbacks.signal?.throwIfAborted();
-						cachedAllModels = models;
 					} catch (error) {
 						if (callbacks.signal?.aborted) throw error;
 						console.warn(
@@ -265,7 +263,10 @@ export default async function (pi: KiloExtensionApi) {
 							error instanceof Error ? error.message : error,
 						);
 					}
-				}),
+				});
+				cachedAllModels = catalog;
+				return credentials;
+			},
 			refreshToken: refreshKiloToken,
 			getApiKey: kiloApiKey,
 			// Called by modelRegistry.refresh() when credentials exist.

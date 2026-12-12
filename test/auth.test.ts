@@ -6,6 +6,7 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -989,6 +990,7 @@ describe("browser PKCE sign-in", () => {
 		});
 		const { login, authorize } = browserAttempt(controller.signal);
 		const page = browse(callbackUrl(await authorize));
+		void page.catch(() => undefined);
 		await firstPost.promise;
 		await vi.advanceTimersByTimeAsync(10_000);
 		expect((await page).status).toBe(400);
@@ -1012,6 +1014,7 @@ describe("browser PKCE sign-in", () => {
 		const rejected = expect(login).rejects.toThrow(`HTTP ${status}, ${error}`);
 		void rejected.catch(() => undefined);
 		const page = browse(callbackUrl(await authorize));
+		void page.catch(() => undefined);
 		await firstPost.promise;
 		await vi.advanceTimersByTimeAsync(45_000);
 		expect((await page).status).toBe(400);
@@ -1019,22 +1022,48 @@ describe("browser PKCE sign-in", () => {
 		expect(fetchMock).toHaveBeenCalledOnce();
 	});
 
-	test("revokes a refresh delivered with a malformed exchange response even on abort", async () => {
+	test.each(["valid", "malformed"])("revokes a refresh from a %s body delivered after cancellation", async (kind) => {
 		const fetchMock = browserFetch([new Response(null, { status: 200 })]);
-		fetchMock.mockImplementationOnce(async () => {
-			controller.abort();
-			return Response.json({ refresh_token: refresh, access_token: "invalid" });
+		const bodyStarted = Promise.withResolvers<void>();
+		const deliver = Promise.withResolvers<void>();
+		const payload: unknown =
+			kind === "valid" ? await mintResponse().json() : { refresh_token: refresh, access_token: "invalid" };
+		fetchMock.mockImplementationOnce(async (_url, init) => {
+			const signal = init?.signal;
+			const body = new ReadableStream<Uint8Array>(
+				{
+					async pull(stream) {
+						const abort = () => stream.error(signal?.reason);
+						signal?.addEventListener("abort", abort, { once: true });
+						bodyStarted.resolve();
+						await deliver.promise;
+						signal?.removeEventListener("abort", abort);
+						if (signal?.aborted) return;
+						stream.enqueue(new TextEncoder().encode(JSON.stringify(payload)));
+						stream.close();
+					},
+				},
+				{ highWaterMark: 0 },
+			);
+			return new Response(body);
 		});
 		const { login, authorize } = browserAttempt(controller.signal);
 		const rejected = expect(login).rejects.toThrow("Login cancelled");
-		expect((await browse(callbackUrl(await authorize))).status).toBe(400);
+		const page = browse(callbackUrl(await authorize));
+		void page.catch(() => undefined);
+		await bodyStarted.promise;
+		controller.abort();
+		deliver.resolve();
+		expect((await page).status).toBe(400);
 		await rejected;
+		await reconcileKiloGrants({ force: true });
 
 		const revoke = fetchMock.mock.calls[1];
 		expect(revoke?.[0]).toBe(`${UTS_ISSUER}/revoke`);
 		expect(formBody(revoke?.[1]).get("token")).toBe(refresh);
 		expect(revoke?.[1]?.signal?.aborted).toBe(false);
 		expect(readState(directory).pending).toEqual([]);
+		expect(readState(directory).revoke).toEqual([]);
 	});
 
 	test("rejects an org-bound mint and revokes its delivered refresh", async () => {
@@ -1120,10 +1149,36 @@ describe("sign-in mode selection", () => {
 });
 
 describe("Pi catalog handoff", () => {
-	test.each(["outage", "cancellation"])("handles a post-login catalog %s", async (scenario) => {
+	let shutdown: (() => Promise<void>) | undefined;
+
+	beforeEach(() => {
 		vi.useFakeTimers();
 		vi.stubEnv("KILO_DEVICE_AUTH", "1");
 		vi.stubEnv("KILO_API_KEY", undefined);
+	});
+
+	afterEach(async () => {
+		try {
+			await shutdown?.();
+		} finally {
+			shutdown = undefined;
+		}
+	});
+
+	async function loadProvider() {
+		type Config = Parameters<KiloExtensionApi["registerProvider"]>[1];
+		const registerProvider = vi.fn<(_provider: unknown, config?: Config) => void>();
+		const on = vi.fn();
+		await kiloExtension({ registerProvider, getThinkingLevel: vi.fn(), on, registerCommand: vi.fn() });
+		const handler = on.mock.calls.find(([event]) => event === "session_shutdown")?.[1];
+		if (!handler) throw new Error("Missing session shutdown handler");
+		shutdown = () => handler({ type: "session_shutdown" }, { mode: "print" });
+		const config = registerProvider.mock.calls[0]?.[1];
+		if (!config?.oauth) throw new Error("Missing registered Kilo OAuth provider");
+		return config.oauth;
+	}
+
+	test.each(["outage", "cancellation"])("handles a post-login catalog %s", async (scenario) => {
 		const directory = withAuthFile("{}");
 		const controller = new AbortController();
 		const fetched = Promise.withResolvers<AbortSignal | null | undefined>();
@@ -1142,11 +1197,7 @@ describe("Pi catalog handoff", () => {
 				return catalog.promise;
 			})
 			.mockResolvedValueOnce(new Response(null, { status: 200 }));
-		type Config = Parameters<KiloExtensionApi["registerProvider"]>[1];
-		const registerProvider = vi.fn<(_provider: unknown, config?: Config) => void>();
-		await kiloExtension({ registerProvider, getThinkingLevel: vi.fn(), on: vi.fn(), registerCommand: vi.fn() });
-		const oauth = registerProvider.mock.calls[0]?.[1]?.oauth;
-		if (!oauth) throw new Error("Missing registered Kilo OAuth provider");
+		const oauth = await loadProvider();
 		const login = oauth.login(loginCallbacks({ signal: controller.signal }));
 		const result =
 			scenario === "outage"
@@ -1155,7 +1206,7 @@ describe("Pi catalog handoff", () => {
 		await vi.advanceTimersByTimeAsync(5000);
 		const signal = await fetched.promise;
 		expect(fetchMock.mock.calls[4]?.[0]).toBe(`${KILO_GATEWAY_BASE}/models`);
-		expect(readState(directory).pending).toEqual([]);
+		expect(readState(directory).pending).toEqual([{ refresh, grantId: sid, since: expect.any(Number) }]);
 
 		if (scenario === "cancellation") controller.abort();
 		catalog.resolve(new Response(null, { status: 503 }));
@@ -1167,6 +1218,63 @@ describe("Pi catalog handoff", () => {
 		} else {
 			expect(readState(directory).pending).toEqual([{ refresh, grantId: sid, since: expect.any(Number) }]);
 			expect(fetchMock).toHaveBeenCalledTimes(5);
+			writeFileSync(join(directory, "auth.json"), JSON.stringify({ kilo: { type: "oauth", ...(await login) } }));
+		}
+	});
+
+	test("keeps the previous account catalog when recording the handoff fails", async () => {
+		const previous = storedCredential({ refresh: replacement.refresh, accountId: "old-team" });
+		const directory = withAuthFile(JSON.stringify({ kilo: previous }));
+		const oldGrant = join(directory, GRANT_DIRECTORY, `${replacement.grantId}.json`);
+		const oldCatalog = {
+			id: "old/model",
+			name: "Old account model",
+			context_length: 10_000,
+			pricing: { prompt: "0", completion: "0" },
+		};
+		const fetchMock = fetchSequence([
+			Response.json({ data: [oldCatalog] }),
+			deviceResponse(),
+			mintResponse(),
+			Response.json({ organizations: [{ id: "new-team", name: "New team" }] }),
+		]);
+		fetchMock
+			.mockImplementationOnce(async () => {
+				renameSync(oldGrant, `${oldGrant}.held`);
+				mkdirSync(oldGrant);
+				return Response.json({ data: [{ ...oldCatalog, id: "new/model" }] });
+			})
+			.mockResolvedValueOnce(new Response(null, { status: 200 }));
+		const oauth = await loadProvider();
+		const login = oauth.login(loginCallbacks({ onSelect: vi.fn().mockResolvedValue("new-team") }));
+		const rejected = expect(login).rejects.toThrow("Kilo sign-in could not be recorded.");
+		try {
+			await vi.advanceTimersByTimeAsync(5000);
+			await rejected;
+			expect(fetchMock.mock.calls[4]?.[1]?.headers).toMatchObject({ "X-KiloCode-OrganizationId": "new-team" });
+			expect(fetchMock.mock.calls[5]?.[0]).toBe(`${UTS_ISSUER}/revoke`);
+			expect(readStoredKiloCredentials()?.accountId).toBe("old-team");
+			const models = oauth.modifyModels?.(
+				[{
+					id: "template",
+					name: "Template",
+					api: "openai-responses",
+					provider: "kilo",
+					baseUrl: KILO_GATEWAY_BASE,
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 1000,
+					maxTokens: 100,
+				}],
+				previous,
+			);
+			expect(models).toMatchObject([{ id: "old/model", headers: { "X-KiloCode-OrganizationId": "old-team" } }]);
+		} finally {
+			if (existsSync(`${oldGrant}.held`)) {
+				rmSync(oldGrant, { recursive: true });
+				renameSync(`${oldGrant}.held`, oldGrant);
+			}
 		}
 	});
 });
@@ -1545,7 +1653,7 @@ describe("device-code sign-in", () => {
 		expect(readState(directory).pending).toEqual([]);
 	});
 
-	test("cancels a picker that has not answered and revokes the grant", async () => {
+	test("rejects cancellation after journaling revocation, without waiting for the network", async () => {
 		vi.useFakeTimers();
 		const directory = withAuthFile("{}");
 		const controller = new AbortController();
@@ -1559,17 +1667,27 @@ describe("device-code sign-in", () => {
 			deviceResponse(),
 			mintResponse(),
 			Response.json({ organizations: [{ id: "team", name: "Team" }] }),
-			new Response(null, { status: 200 }),
 		]);
+		const response = Promise.withResolvers<Response>();
+		fetchMock.mockImplementationOnce(() => response.promise);
 		const login = loginKilo(loginCallbacks({ signal: controller.signal, onSelect }));
-		const rejected = expect(login).rejects.toThrow("Login cancelled");
+		const outcome = login.catch((error: unknown) => error);
 		await vi.advanceTimersByTimeAsync(5000);
 		await picking.promise;
 		controller.abort();
 
-		await rejected;
-		expect(fetchMock.mock.calls[3]?.[0]).toBe(`${UTS_ISSUER}/revoke`);
-		expect(readState(directory).pending).toEqual([]);
+		try {
+			const settled = await Promise.race([outcome, vi.advanceTimersByTimeAsync(0).then(() => "still waiting")]);
+			expect(settled).toMatchObject({ message: "Login cancelled" });
+			expect(fetchMock.mock.calls[3]?.[0]).toBe(`${UTS_ISSUER}/revoke`);
+			expect(readState(directory).revoke).toEqual([primary]);
+			expect(readState(directory).pending).toEqual([]);
+		} finally {
+			response.resolve(new Response(null, { status: 200 }));
+			await outcome;
+			await reconcileKiloGrants({ force: true });
+		}
+		expect(readState(directory).revoke).toEqual([]);
 	});
 
 	test("revokes when the picker returns a choice that was not offered", async () => {
@@ -1590,7 +1708,7 @@ describe("device-code sign-in", () => {
 		expect(readState(directory).pending).toEqual([]);
 	});
 
-	test("does not record a grant before preparing the handoff", async () => {
+	test("journals the grant before preparation and restarts the pending grace at handoff", async () => {
 		vi.useFakeTimers();
 		const directory = withAuthFile("{}");
 		const preparing = Promise.withResolvers<void>();
@@ -1603,10 +1721,14 @@ describe("device-code sign-in", () => {
 		await vi.advanceTimersByTimeAsync(5000);
 		await preparing.promise;
 
-		expect(readState(directory).pending).toEqual([]);
-		prepared.resolve();
-		await expect(login).resolves.toMatchObject({ refresh });
-		expect(readState(directory).pending).toEqual([{ refresh, grantId: sid, since: expect.any(Number) }]);
+		try {
+			expect(readState(directory).pending).toEqual([{ refresh, grantId: sid, since: Date.now() }]);
+			await vi.advanceTimersByTimeAsync(30_000);
+		} finally {
+			prepared.resolve();
+			await expect(login).resolves.toMatchObject({ refresh });
+		}
+		expect(readState(directory).pending).toEqual([{ refresh, grantId: sid, since: Date.now() }]);
 	});
 
 	test("revokes a grant that the organization picker abandoned", async () => {
@@ -2066,10 +2188,19 @@ describe("reconcileKiloGrants", () => {
 	});
 
 	test("wakes when a locally issued pending grant outlives its grace", async () => {
+		localDesktop();
+		vi.stubEnv("KILO_DEVICE_AUTH", "1");
 		vi.useFakeTimers();
 		const directory = withAuthFile(JSON.stringify({}));
 		fetchSequence([deviceResponse(), mintResponse(), profileResponse()]);
-		const promise = loginKilo(loginCallbacks());
+		const promise = loginKilo(
+			loginCallbacks({
+				onAuth: () => {
+					throw new Error("Expected device sign-in");
+				},
+			}),
+		);
+		void promise.catch(() => undefined);
 		await vi.advanceTimersByTimeAsync(5000);
 		await promise;
 		expect(readState(directory).pending).toHaveLength(1);
@@ -2123,10 +2254,19 @@ describe("reconcileKiloGrants", () => {
 	});
 
 	test("revokes a locally issued pending grant only on a forced local pass", async () => {
+		localDesktop();
+		vi.stubEnv("KILO_DEVICE_AUTH", "1");
 		vi.useFakeTimers();
 		const directory = withAuthFile(JSON.stringify({}));
 		const loginFetch = fetchSequence([deviceResponse(), mintResponse(), profileResponse()]);
-		const promise = loginKilo(loginCallbacks());
+		const promise = loginKilo(
+			loginCallbacks({
+				onAuth: () => {
+					throw new Error("Expected device sign-in");
+				},
+			}),
+		);
+		void promise.catch(() => undefined);
 		await vi.advanceTimersByTimeAsync(5000);
 		await promise;
 		expect(readState(directory).pending).toHaveLength(1);

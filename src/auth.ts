@@ -617,50 +617,54 @@ async function revokeGrant(refresh: string, signal?: AbortSignal): Promise<void>
 /** Grants this process issued; a shutdown may treat one as abandoned without the long grace. */
 const locallyIssuedGrantIds = new Set<string>();
 
-/** Records a minted grant as pending until Pi commits it to auth.json. */
-function recordNewGrant(refresh: string): void {
+function recordNewGrant(refresh: string, phase: "preparing" | "handoff"): void {
 	const grantId = refreshGrantId(refresh);
 	if (grantId === undefined) throw invalidResponse();
-	locallyIssuedGrantIds.add(grantId);
 	try {
-		const previous = readStoredKiloCredentials();
-		const previousGrantId = previous ? refreshGrantId(previous.refresh) : undefined;
-		if (previous && previousGrantId && previousGrantId !== grantId) {
-			writeGrantFile({ version: 1, grantId: previousGrantId, refresh: previous.refresh, state: "revoke" });
+		if (phase === "handoff") {
+			const previous = readStoredKiloCredentials();
+			const previousGrantId = previous ? refreshGrantId(previous.refresh) : undefined;
+			if (previous && previousGrantId && previousGrantId !== grantId) {
+				writeGrantFile({ version: 1, grantId: previousGrantId, refresh: previous.refresh, state: "revoke" });
+			}
 		}
 		writeGrantFile({ version: 1, grantId, refresh, state: "pending", since: Date.now() });
-		// An idle Pi must still clean this up if it never commits the grant to auth.json.
-		armPendingExpiry(LOCAL_PENDING_GRACE_MS + 1);
+		if (phase === "handoff") {
+			locallyIssuedGrantIds.add(grantId);
+			armPendingExpiry(LOCAL_PENDING_GRACE_MS + 1);
+		}
 	} catch (error) {
 		console.warn("[kilo] Failed to record the Kilo sign-in grant:", error instanceof Error ? error.message : error);
 		throw new KiloAuthError("Kilo sign-in could not be recorded. Please try again.");
 	}
 }
 
-/** Queues a grant the login issued but will never hand to Pi, then revokes it now. */
-async function discardGrant(refresh: string): Promise<void> {
+async function discardGrant(refresh: string, mode: "background" | "foreground"): Promise<void> {
 	const grantId = refreshGrantId(refresh);
 	if (grantId === undefined) return;
 	locallyIssuedGrantIds.delete(grantId);
 	try {
 		writeGrantFile({ version: 1, grantId, refresh, state: "revoke" });
+		if (mode === "background") {
+			void reconcileKiloGrants({ force: true });
+			return;
+		}
 	} catch (error) {
 		console.warn(
 			"[kilo] Failed to record the abandoned Kilo sign-in:",
 			error instanceof Error ? error.message : error,
 		);
 	}
-	try {
-		await revokeGrant(refresh);
-		removeGrantFile(grantId);
-	} catch (error) {
-		console.warn(
-			"[kilo] Failed to revoke the abandoned Kilo sign-in:",
-			error instanceof Error ? error.message : error,
-		);
-		// The grant file keeps the revocation; retry while Pi idles.
-		if (existsSync(grantFilePath(grantId))) scheduleRevokeRetry();
-	}
+	const revoke = revokeGrant(refresh)
+		.then(() => removeGrantFile(grantId))
+		.catch((error: unknown) => {
+			console.warn(
+				"[kilo] Failed to revoke the abandoned Kilo sign-in:",
+				error instanceof Error ? error.message : error,
+			);
+			if (existsSync(grantFilePath(grantId))) scheduleRevokeRetry();
+		});
+	if (mode === "foreground") await revoke;
 }
 
 let reconcileAt = 0;
@@ -973,7 +977,6 @@ async function redeemCode(
 	const deadline = Date.now() + REDEMPTION_WINDOW_MS;
 	const timeout = new AbortController();
 	const timer = setTimeout(() => timeout.abort(temporarilyUnavailable()), REDEMPTION_WINDOW_MS);
-	const redemptionSignal = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
 	const body = new URLSearchParams({
 		grant_type: "authorization_code",
 		client_id: UTS_CLIENT_ID,
@@ -983,9 +986,11 @@ async function redeemCode(
 	});
 	try {
 		for (let retries = 0; ; retries += 1) {
-			redemptionSignal.throwIfAborted();
+			signal?.throwIfAborted();
+			timeout.signal.throwIfAborted();
 			try {
-				return await requestTokens(body, key, redemptionSignal);
+				// UTS can mint before the response arrives; keep reading so cancellation can revoke the grant.
+				return await requestTokens(body, key, timeout.signal);
 			} catch (error) {
 				if (
 					!(error instanceof KiloAuthError) ||
@@ -998,7 +1003,7 @@ async function redeemCode(
 				}
 				const delay = Math.max(1000 * (retries + 1), error.retryAfterMs);
 				if (delay >= deadline - Date.now()) throw error;
-				await abortableSleep(delay, redemptionSignal);
+				await abortableSleep(delay, signal);
 			}
 		}
 	} finally {
@@ -1052,13 +1057,16 @@ export async function loginKilo(
 			...(organizationId ? { accountId: organizationId } : {}),
 		};
 		if (signal?.aborted) throw new Error("Login cancelled");
-		await prepare?.(credentials);
-		if (signal?.aborted) throw new Error("Login cancelled");
-		recordNewGrant(credentials.refresh);
+		if (prepare) {
+			recordNewGrant(credentials.refresh, "preparing");
+			await prepare(credentials);
+			if (signal?.aborted) throw new Error("Login cancelled");
+		}
+		recordNewGrant(credentials.refresh, "handoff");
 		return credentials;
 	} catch (error) {
 		refresh ??= error instanceof KiloAuthError ? error.refreshToken : undefined;
-		if (refresh !== undefined) await discardGrant(refresh);
+		if (refresh !== undefined) await discardGrant(refresh, signal?.aborted ? "background" : "foreground");
 		if (signal?.aborted) throw new Error("Login cancelled");
 		throw error;
 	}

@@ -39,13 +39,13 @@ Start Pi as usual:
 pi
 ```
 
-Free models are available immediately. To access all models, sign in with your [Kilo](https://kilo.ai) account:
+Free models are available immediately. To access all models, run this command in an interactive Pi session and sign in with your [Kilo](https://kilo.ai) account:
 
 ```text
 /login kilo
 ```
 
-On a local desktop, Pi opens your browser for sign-in. In SSH, CI, or a headless or non-interactive terminal, Pi displays a verification URL and device code instead. To force device-code sign-in, start Pi with `KILO_DEVICE_AUTH=1 pi`.
+On a local desktop, Pi opens your browser for sign-in. Over SSH or on headless Linux, Pi displays a verification URL and device code instead. To force device-code sign-in, start Pi with `KILO_DEVICE_AUTH=1 pi`. Non-interactive Pi sessions do not run `/login` commands.
 
 Sign-in uses Kilo's UTS OAuth service, which issues short-lived access tokens for the Kilo API and the AI gateway and keeps a revocable refresh grant. A sign-in stored by an earlier version is not reused; run `/login kilo` once after upgrading. When your account belongs to organizations, Pi lets you choose which Kilo account to use after sign-in.
 
