@@ -1,6 +1,6 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ProviderModelConfig } from "@earendil-works/pi-coding-agent";
-import { KILO_API_BASE, withOrganizationHeader } from "./api.ts";
+import { KILO_API_BASE, KILO_ORG_HEADER, withOrganizationHeader } from "./api.ts";
 
 export type KiloChatModelConfig = Extract<ProviderModelConfig, { type?: "chat" }>;
 
@@ -192,12 +192,19 @@ export function mergeKiloCatalogModels(
 	organizationId?: string,
 ): Model<Api>[] {
 	if (catalog.length === 0) {
-		if (!organizationId) return models;
-		return models.map((model) =>
-			model.provider === "kilo"
-				? { ...model, headers: withOrganizationHeader(model.headers ?? {}, organizationId) }
-				: model,
-		);
+		if (!models.some((model) => model.provider === "kilo" && model.headers?.[KILO_ORG_HEADER] !== organizationId)) {
+			return models;
+		}
+		return models.map((model) => {
+			if (model.provider !== "kilo") return model;
+			const { [KILO_ORG_HEADER]: _removed, ...rest } = model.headers ?? {};
+			const headers = organizationId
+				? withOrganizationHeader(rest, organizationId)
+				: Object.keys(rest).length > 0
+					? rest
+					: undefined;
+			return { ...model, headers };
+		});
 	}
 	// Use an existing kilo model as a template for provider metadata
 	const template = models.find((m) => m.provider === "kilo");

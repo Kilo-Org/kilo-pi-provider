@@ -248,7 +248,7 @@ export default async function (pi: KiloExtensionApi) {
 		return {
 			name: "Kilo",
 			login: async (callbacks: OAuthLoginCallbacks) => {
-				let catalog: KiloChatModelConfig[] = [];
+				let catalog: KiloChatModelConfig[] | undefined;
 				const credentials = await loginKilo(callbacks, async (cred) => {
 					try {
 						catalog = await fetchKiloModels({
@@ -264,7 +264,7 @@ export default async function (pi: KiloExtensionApi) {
 						);
 					}
 				});
-				cachedAllModels = catalog;
+				if (catalog) cachedAllModels = catalog;
 				return credentials;
 			},
 			refreshToken: refreshKiloToken,

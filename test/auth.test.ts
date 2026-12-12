@@ -1326,7 +1326,10 @@ describe("Pi catalog handoff", () => {
 		}
 	});
 
-	test("uses the selected billing organization on startup models after a catalog outage", async () => {
+	test.each([
+		["new-team", { "X-KiloCode-OrganizationId": "new-team" }],
+		["personal", undefined],
+	])("stamps %s billing onto cached startup models after a catalog outage", async (choice, headers) => {
 		const directory = withStoredCredential({ refresh: replacement.refresh, accountId: "old-team" });
 		const fetchMock = fetchSequence([
 			Response.json({ data: [startupModel] }),
@@ -1337,21 +1340,16 @@ describe("Pi catalog handoff", () => {
 			new Response(null, { status: 200 }),
 		]);
 		const oauth = await loadProvider();
-		const login = oauth.login(loginCallbacks({ onSelect: vi.fn().mockResolvedValue("new-team") }));
+		const login = oauth.login(loginCallbacks({ onSelect: vi.fn().mockResolvedValue(choice) }));
 		await vi.advanceTimersByTimeAsync(5000);
 		const credentials = await login;
 		writeFileSync(join(directory, "auth.json"), JSON.stringify({ kilo: { ...credentials, type: "oauth" } }));
 
-		const existing = [
-			{ ...registeredModel, headers: { "X-KiloCode-OrganizationId": "old-team", "X-Other": "keep" } },
-			{ ...registeredModel, provider: "other", headers: { "X-Other": "keep" } },
-		];
+		const template = { ...registeredModel, id: "free/fallback", headers: { "X-KiloCode-OrganizationId": "old-team" } };
+		const other = { ...registeredModel, provider: "other", headers: { "X-Other": "keep" } };
 		expect(fetchMock.mock.calls[0]?.[1]?.headers).toMatchObject({ "X-KiloCode-OrganizationId": "old-team" });
-		expect(fetchMock.mock.calls[4]?.[1]?.headers).toMatchObject({ "X-KiloCode-OrganizationId": "new-team" });
-		expect(oauth.modifyModels?.(existing, credentials)).toMatchObject([
-			{ id: startupModel.id, headers: { "X-KiloCode-OrganizationId": "new-team", "X-Other": "keep" } },
-			existing[1],
-		]);
+		const models = oauth.modifyModels?.([template, other], credentials);
+		expect(models).toEqual([other, expect.objectContaining({ id: startupModel.id, headers })]);
 	});
 
 	test("keeps the previous account catalog when recording the handoff fails", async () => {
