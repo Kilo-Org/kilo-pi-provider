@@ -8,6 +8,7 @@ import {
 	readFileSync,
 	renameSync,
 	rmSync,
+	watch,
 	writeFileSync,
 } from "node:fs";
 import { request, Server } from "node:http";
@@ -42,6 +43,11 @@ import {
 	watchKiloCredentials,
 } from "../src/auth.ts";
 import kiloExtension, { type KiloExtensionApi } from "../src/index.ts";
+
+vi.mock("node:fs", async (importOriginal) => {
+	const fs = await importOriginal<{ watch: typeof watch }>();
+	return { ...fs, watch: vi.fn(fs.watch) };
+});
 
 const UTS_ISSUER = "https://uts.kiloapps.io";
 const CLIENT_ID = "kilo-pi";
@@ -1158,11 +1164,9 @@ describe("Pi catalog handoff", () => {
 	});
 
 	afterEach(async () => {
-		try {
-			await shutdown?.();
-		} finally {
-			shutdown = undefined;
-		}
+		const stop = shutdown;
+		shutdown = undefined;
+		await stop?.();
 	});
 
 	async function loadProvider() {
@@ -1172,7 +1176,13 @@ describe("Pi catalog handoff", () => {
 		await kiloExtension({ registerProvider, getThinkingLevel: vi.fn(), on, registerCommand: vi.fn() });
 		const handler = on.mock.calls.find(([event]) => event === "session_shutdown")?.[1];
 		if (!handler) throw new Error("Missing session shutdown handler");
-		shutdown = () => handler({ type: "session_shutdown" }, { mode: "print" });
+		const result = vi.mocked(watch).mock.results.at(-1);
+		if (result?.type !== "return") throw new Error("Missing native credential watcher");
+		const close = vi.spyOn(result.value, "close");
+		shutdown = async () => {
+			await handler({ type: "session_shutdown" }, { mode: "print" });
+			expect(close).toHaveBeenCalledOnce();
+		};
 		const config = registerProvider.mock.calls[0]?.[1];
 		if (!config?.oauth) throw new Error("Missing registered Kilo OAuth provider");
 		return config.oauth;
@@ -1225,6 +1235,7 @@ describe("Pi catalog handoff", () => {
 	test("keeps the previous account catalog when recording the handoff fails", async () => {
 		const previous = storedCredential({ refresh: replacement.refresh, accountId: "old-team" });
 		const directory = withAuthFile(JSON.stringify({ kilo: previous }));
+		writeState(directory, { pending: [], active: replacement });
 		const oldGrant = join(directory, GRANT_DIRECTORY, `${replacement.grantId}.json`);
 		const oldCatalog = {
 			id: "old/model",
@@ -1248,6 +1259,7 @@ describe("Pi catalog handoff", () => {
 		const oauth = await loadProvider();
 		const login = oauth.login(loginCallbacks({ onSelect: vi.fn().mockResolvedValue("new-team") }));
 		const rejected = expect(login).rejects.toThrow("Kilo sign-in could not be recorded.");
+		void rejected.catch(() => undefined);
 		try {
 			await vi.advanceTimersByTimeAsync(5000);
 			await rejected;
@@ -1255,18 +1267,20 @@ describe("Pi catalog handoff", () => {
 			expect(fetchMock.mock.calls[5]?.[0]).toBe(`${UTS_ISSUER}/revoke`);
 			expect(readStoredKiloCredentials()?.accountId).toBe("old-team");
 			const models = oauth.modifyModels?.(
-				[{
-					id: "template",
-					name: "Template",
-					api: "openai-responses",
-					provider: "kilo",
-					baseUrl: KILO_GATEWAY_BASE,
-					reasoning: false,
-					input: ["text"],
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-					contextWindow: 1000,
-					maxTokens: 100,
-				}],
+				[
+					{
+						id: "template",
+						name: "Template",
+						api: "openai-responses",
+						provider: "kilo",
+						baseUrl: KILO_GATEWAY_BASE,
+						reasoning: false,
+						input: ["text"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: 1000,
+						maxTokens: 100,
+					},
+				],
 				previous,
 			);
 			expect(models).toMatchObject([{ id: "old/model", headers: { "X-KiloCode-OrganizationId": "old-team" } }]);
