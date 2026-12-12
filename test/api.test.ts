@@ -186,7 +186,7 @@ describe("fetchKiloProfile", () => {
 	])("rejects malformed organization choices: %j", async (profile) => {
 		vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json(profile)));
 
-		await expect(fetchKiloProfile("access-token")).rejects.toThrow();
+		await expect(fetchKiloProfile("access-token")).rejects.toThrow("Invalid Kilo profile response");
 	});
 
 	test("throws the exact error for a non-OK response", async () => {

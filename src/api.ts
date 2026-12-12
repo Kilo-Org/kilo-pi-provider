@@ -79,17 +79,23 @@ export async function fetchKiloModelCatalog(request: KiloModelCatalogRequest = {
 	return json.data;
 }
 
-const KiloProfile = Type.Object({
-	organizations: Type.Optional(
-		Type.Array(
-			Type.Object({
-				id: Type.String({ minLength: 1 }),
-				name: Type.String({ minLength: 1 }),
-				role: Type.Optional(Type.String()),
-			}),
+const KiloProfile = Type.Object(
+	{
+		organizations: Type.Optional(
+			Type.Array(
+				Type.Object(
+					{
+						id: Type.String({ minLength: 1 }),
+						name: Type.String({ minLength: 1 }),
+						role: Type.Optional(Type.String()),
+					},
+					{ additionalProperties: true },
+				),
+			),
 		),
-	),
-});
+	},
+	{ additionalProperties: true },
+);
 export type KiloProfile = Type.Static<typeof KiloProfile>;
 
 export async function fetchKiloProfile(token: string, signal?: AbortSignal): Promise<KiloProfile> {
@@ -106,7 +112,9 @@ export async function fetchKiloProfile(token: string, signal?: AbortSignal): Pro
 		throw new Error(`Failed to fetch Kilo profile: ${response.status}`);
 	}
 
-	return Value.Decode(KiloProfile, await response.json());
+	const profile: unknown = await response.json();
+	if (!Value.Check(KiloProfile, profile)) throw new Error("Invalid Kilo profile response");
+	return profile;
 }
 
 interface KiloBalance {

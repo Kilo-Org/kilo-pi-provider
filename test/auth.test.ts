@@ -1074,7 +1074,7 @@ describe("sign-in mode selection", () => {
 });
 
 describe("Pi catalog handoff", () => {
-	test.each(["outage", "cancelled"])("handles a %s post-login catalog", async (scenario) => {
+	test.each(["outage", "cancellation"])("handles a post-login catalog %s", async (scenario) => {
 		vi.useFakeTimers();
 		vi.stubEnv("KILO_DEVICE_AUTH", "1");
 		vi.stubEnv("KILO_API_KEY", undefined);
@@ -1096,9 +1096,10 @@ describe("Pi catalog handoff", () => {
 				return catalog.promise;
 			})
 			.mockResolvedValueOnce(new Response(null, { status: 200 }));
-		const registerProvider = vi.fn<KiloExtensionApi["registerProvider"]>();
+		type Config = Parameters<KiloExtensionApi["registerProvider"]>[1];
+		const registerProvider = vi.fn<(_provider: unknown, config?: Config) => void>();
 		await kiloExtension({ registerProvider, getThinkingLevel: vi.fn(), on: vi.fn(), registerCommand: vi.fn() });
-		const oauth = registerProvider.mock.calls[0]?.[1].oauth;
+		const oauth = registerProvider.mock.calls[0]?.[1]?.oauth;
 		if (!oauth) throw new Error("Missing registered Kilo OAuth provider");
 		const login = oauth.login(loginCallbacks({ signal: controller.signal }));
 		const result =
@@ -1110,11 +1111,11 @@ describe("Pi catalog handoff", () => {
 		expect(fetchMock.mock.calls[4]?.[0]).toBe(`${KILO_GATEWAY_BASE}/models`);
 		expect(readState(directory).pending).toEqual([]);
 
-		if (scenario === "cancelled") controller.abort();
+		if (scenario === "cancellation") controller.abort();
 		catalog.resolve(new Response(null, { status: 503 }));
 		await result;
-		expect(signal?.aborted).toBe(scenario === "cancelled");
-		if (scenario === "cancelled") {
+		expect(signal?.aborted).toBe(scenario === "cancellation");
+		if (scenario === "cancellation") {
 			expect(readState(directory).pending).toEqual([]);
 			expect(fetchMock.mock.calls[5]?.[0]).toBe(`${UTS_ISSUER}/revoke`);
 		} else {
@@ -2315,9 +2316,9 @@ describe("selectKiloOrganization", () => {
 	test("treats a dismissed account picker as cancellation, not personal selection", async () => {
 		fetchSequence([Response.json({ organizations: [{ id: "org-1", name: "Org 1" }] })]);
 
-		await expect(
-			selectKiloOrganization("token", { onSelect: vi.fn().mockResolvedValue(undefined) }),
-		).rejects.toThrow("Login cancelled");
+		await expect(selectKiloOrganization("token", { onSelect: vi.fn().mockResolvedValue(undefined) })).rejects.toThrow(
+			"Login cancelled",
+		);
 	});
 
 	test("returns the selected organization ID", async () => {

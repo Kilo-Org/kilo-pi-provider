@@ -1,4 +1,12 @@
-import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, type KeyObject, randomUUID, sign } from "node:crypto";
+import {
+	createHash,
+	createPrivateKey,
+	createPublicKey,
+	generateKeyPairSync,
+	type KeyObject,
+	randomUUID,
+	sign,
+} from "node:crypto";
 import {
 	chmodSync,
 	existsSync,
@@ -500,15 +508,11 @@ async function requestTokens(body: URLSearchParams, key: string, signal?: AbortS
 		}
 		throw invalidResponse();
 	}
-	const deliveredRefresh = refreshTokenOf(payload);
-	try {
-		return Value.Decode(TokenResponse, payload);
-	} catch {
-		// The grant may be live even when the token envelope is not: let the caller revoke it.
-		throw new KiloAuthError("Kilo returned an invalid sign-in response. Please try again.", {
-			...(deliveredRefresh === undefined ? {} : { refreshToken: deliveredRefresh }),
-		});
-	}
+	if (Value.Check(TokenResponse, payload)) return payload;
+	// Keep the delivered refresh even when the rest of the response fails validation.
+	throw new KiloAuthError("Kilo returned an invalid sign-in response. Please try again.", {
+		refreshToken: refreshTokenOf(payload),
+	});
 }
 
 /** A delivered refresh token the whole response schema cannot vouch for. */
@@ -521,12 +525,14 @@ function refreshTokenOf(payload: unknown): string | undefined {
 function decodeClaims(token: string): AccessTokenClaims {
 	const segments = token.split(".");
 	if (segments.length !== 3 || segments.some((segment) => segment.length === 0)) throw invalidResponse();
+	let claims: unknown;
 	try {
-		const claims: unknown = JSON.parse(Buffer.from(segments[1] ?? "", "base64url").toString("utf8"));
-		return Value.Decode(AccessTokenClaims, claims);
+		claims = JSON.parse(Buffer.from(segments[1] ?? "", "base64url").toString("utf8"));
 	} catch {
 		throw invalidResponse();
 	}
+	if (!Value.Check(AccessTokenClaims, claims)) throw invalidResponse();
+	return claims;
 }
 
 /** The grant id a first-party refresh token names, which every access token repeats as `sid`. */
@@ -1029,7 +1035,8 @@ export async function loginKilo(
 					dpop_jkt: createHash("sha256").update(JSON.stringify({ crv, kty, x, y })).digest("base64url"),
 				},
 				callbacks,
-				async (code, redirectUri, verifier) => acceptMint(await redeemCode(code, redirectUri, verifier, key, signal)),
+				async (code, redirectUri, verifier) =>
+					acceptMint(await redeemCode(code, redirectUri, verifier, key, signal)),
 			);
 			if (browser.kind === "completed") minted = browser.result;
 		}

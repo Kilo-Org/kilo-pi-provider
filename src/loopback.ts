@@ -18,7 +18,9 @@ const pageHeaders = {
 
 function reply(response: ServerResponse, status: number, message: string): void {
 	response.writeHead(status, pageHeaders);
-	response.end(`<!doctype html><html lang="en"><meta charset="utf-8"><title>Kilo sign-in</title><style>body{font:1rem system-ui;max-width:36rem;margin:10vh auto;padding:0 1rem}</style><h1>Kilo sign-in</h1><p>${message}</p></html>`);
+	response.end(
+		`<!doctype html><html lang="en"><meta charset="utf-8"><title>Kilo sign-in</title><style>body{font:1rem system-ui;max-width:36rem;margin:10vh auto;padding:0 1rem}</style><h1>Kilo sign-in</h1><p>${message}</p></html>`,
+	);
 }
 
 type Callback = { kind: "code"; code: string } | { kind: "oauth_error"; error: string };
@@ -90,9 +92,9 @@ export async function runLoopbackLogin<T>(
 			if (request.method !== "GET" || hosts?.length !== 1 || hosts[0] !== host || target.includes("#")) {
 				return reply(response, 400, "Invalid sign-in callback.");
 			}
-			if (listener.kind !== "waiting") return reply(response, 200, "Return to Pi to check your sign-in.");
 			const result = parseCallback(new URLSearchParams(target.slice(queryStart + 1)), expectedState, issuer);
 			if (!result) return reply(response, 400, "Invalid sign-in callback.");
+			if (listener.kind !== "waiting") return reply(response, 200, "Return to Pi to check your sign-in.");
 			listener = { kind: "redeeming" };
 			callback.resolve({ result, response });
 		});
@@ -114,7 +116,9 @@ export async function runLoopbackLogin<T>(
 		let message = "Kilo sign-in failed. Return to Pi for details.";
 		try {
 			if (result.kind === "oauth_error") {
-				throw new Error(result.error === "access_denied" ? "Authorization denied by user." : "Kilo authorization failed.");
+				throw new Error(
+					result.error === "access_denied" ? "Authorization denied by user." : "Kilo authorization failed.",
+				);
 			}
 			const completed = await redeem(result.code, redirectUri, verifier);
 			status = 200;
