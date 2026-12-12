@@ -89,7 +89,13 @@ export async function runLoopbackLogin<T>(
 			const path = queryStart === -1 ? target : target.slice(0, queryStart);
 			if (path !== CALLBACK_PATH) return reply(response, 404, "Page not found.");
 			const hosts = request.headersDistinct.host;
-			if (request.method !== "GET" || hosts?.length !== 1 || hosts[0] !== host || target.includes("#")) {
+			if (
+				request.method !== "GET" ||
+				hosts?.length !== 1 ||
+				hosts[0] !== host ||
+				target.includes("#") ||
+				/%(?![a-f0-9]{2})/iu.test(target)
+			) {
 				return reply(response, 400, "Invalid sign-in callback.");
 			}
 			const result = parseCallback(new URLSearchParams(target.slice(queryStart + 1)), expectedState, issuer);

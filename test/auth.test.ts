@@ -781,6 +781,8 @@ describe("browser PKCE sign-in", () => {
 	afterEach(() => controller.abort());
 
 	test("opens a real loopback, uses S256 and matching DPoP, and mints without an org", async () => {
+		vi.stubEnv("DISPLAY", undefined);
+		vi.stubEnv("WAYLAND_DISPLAY", "wayland-0");
 		const fetchMock = browserFetch([mintResponse(), profileResponse()]);
 		const { login, authorize, callbacks } = browserAttempt(controller.signal);
 		const url = await authorize;
@@ -869,6 +871,9 @@ describe("browser PKCE sign-in", () => {
 		expect((await browse(new URL("/favicon.ico", good))).status).toBe(404);
 		expect((await browse(good, { headers: { Host: `localhost:${good.port}` } })).status).toBe(400);
 		expect((await browse(good, { method: "POST" })).status).toBe(400);
+		const badEncoding = new URL(good);
+		badEncoding.search = badEncoding.search.replace("synthetic-code", "%broken");
+		expect((await browse(badEncoding)).status).toBe(400);
 		for (const [parameter, value] of [
 			["error", "do-not-reflect-this"],
 			["code", "do-not-reflect-this"],
@@ -969,6 +974,28 @@ describe("browser PKCE sign-in", () => {
 		expect(new Set(proofs).size).toBe(3);
 	});
 
+	test("stops exchanging the browser code after two transient retries", async () => {
+		vi.useFakeTimers();
+		const firstPost = Promise.withResolvers<void>();
+		const fetchMock = browserFetch([
+			oauthError("temporarily_unavailable", 503),
+			oauthError("temporarily_unavailable", 503),
+			mintResponse(),
+			profileResponse(),
+		]);
+		fetchMock.mockImplementationOnce(async () => {
+			firstPost.resolve();
+			return oauthError("temporarily_unavailable", 503);
+		});
+		const { login, authorize } = browserAttempt(controller.signal);
+		const page = browse(callbackUrl(await authorize));
+		await firstPost.promise;
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect((await page).status).toBe(400);
+		await expect(login).rejects.toThrow("HTTP 503, temporarily_unavailable");
+		expect(fetchMock).toHaveBeenCalledTimes(3);
+	});
+
 	test.each([
 		[503, "server_error", "1"],
 		[500, "temporarily_unavailable", "1"],
@@ -1054,9 +1081,28 @@ describe("sign-in mode selection", () => {
 		expect(listen).not.toHaveBeenCalled();
 	});
 
+	test.runIf(process.platform === "linux")("uses a device code on Linux without a display", async () => {
+		vi.stubEnv("DISPLAY", undefined);
+		vi.stubEnv("WAYLAND_DISPLAY", undefined);
+		const listen = vi.spyOn(Server.prototype, "listen");
+		vi.useFakeTimers();
+		withAuthFile("{}");
+		fetchSequence([deviceResponse(), mintResponse(), profileResponse()]);
+		const callbacks = loginCallbacks();
+
+		const login = loginKilo(callbacks);
+		await vi.advanceTimersByTimeAsync(5000);
+
+		await expect(login).resolves.toMatchObject({ refresh });
+		expect(callbacks.onDeviceCode).toHaveBeenCalledOnce();
+		expect(callbacks.onAuth).not.toHaveBeenCalled();
+		expect(listen).not.toHaveBeenCalled();
+	});
+
 	test("falls back silently if binding the browser listener fails", async () => {
-		vi.spyOn(Server.prototype, "listen").mockImplementation(() => {
-			throw Object.assign(new Error("loopback is unavailable"), { code: "EADDRNOTAVAIL" });
+		vi.spyOn(Server.prototype, "listen").mockImplementation(function (this: Server) {
+			queueMicrotask(() => this.emit("error", Object.assign(new Error("unavailable"), { code: "EADDRNOTAVAIL" })));
+			return this;
 		});
 		vi.useFakeTimers();
 		withAuthFile("{}");
@@ -1536,10 +1582,10 @@ describe("device-code sign-in", () => {
 			new Response(null, { status: 200 }),
 		]);
 		const login = loginKilo(loginCallbacks({ onSelect: vi.fn().mockResolvedValue("not-offered") }));
-		const rejected = expect(login).rejects.toThrow("Pi selected an unknown Kilo account.");
+		void login.catch(() => undefined);
 		await vi.advanceTimersByTimeAsync(5000);
 
-		await rejected;
+		await expect(login).rejects.toThrow("Pi selected an unknown Kilo account.");
 		expect(fetchMock.mock.calls[3]?.[0]).toBe(`${UTS_ISSUER}/revoke`);
 		expect(readState(directory).pending).toEqual([]);
 	});
