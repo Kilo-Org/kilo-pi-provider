@@ -18,6 +18,10 @@ Release versions use calendar versioning: `YYYY.MM.PATCH`. `PATCH` starts at `0`
 - Let Escape cancel a stalled usage refresh.
 - Revoke the Kilo sign-in grant after Pi commits its replacement, and after Pi signs out; a failed revocation stays queued until UTS confirms it.
 
+### Fixed
+
+- Prevent unknown gateway rates from making Pi's session cost estimate negative for auto-routing models.
+
 ## [2026.09.3] - 2026-09-29
 
 ### Fixed
