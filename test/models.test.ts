@@ -166,6 +166,16 @@ describe("mergeKiloCatalogModels", () => {
 });
 
 describe("mapOpenRouterModel", () => {
+	test("maps unavailable router rates to zero while converting known rates per million tokens", () => {
+		const model = mapOpenRouterModel({
+			...paidCatalogModel,
+			id: "openrouter/auto",
+			pricing: { prompt: "-1", completion: "-1", input_cache_read: "0", input_cache_write: "0.000002" },
+		});
+
+		expect(model.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 2 });
+	});
+
 	test("routes OpenAI models to Responses and other models to chat completions", () => {
 		const completionsModel = mapOpenRouterModel(modelWithGatewayVariants);
 		const responsesModel = mapOpenRouterModel({

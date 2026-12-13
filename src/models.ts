@@ -42,10 +42,9 @@ export interface OpenRouterModel {
 
 export function parsePrice(price: string | null | undefined): number {
 	if (!price) return 0;
-	const parsed = parseFloat(price);
-	if (Number.isNaN(parsed)) return 0;
-	// OpenRouter prices are per-token; Pi expects per-million-token
-	return parsed * 1_000_000;
+	// Pi expects a rate per million tokens. Routers can report -1 for an unknown rate.
+	const perMillion = parseFloat(price) * 1_000_000;
+	return Number.isFinite(perMillion) && perMillion > 0 ? perMillion : 0;
 }
 
 export function isFreeModel(m: OpenRouterModel): boolean {
