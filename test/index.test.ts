@@ -266,6 +266,39 @@ test("registers anonymous free models from the Kilo catalog", async () => {
 	);
 });
 
+test("adds the Kilo session header to chat-completions requests", async () => {
+	const runtime = createRuntime({ apiKey: "api-key" });
+
+	await kiloExtension(extensionApi(vi.fn(), runtime.on));
+	const headers: Record<string, string | null> = {};
+	await handler(runtime.on, "before_provider_headers")(
+		{ type: "before_provider_headers", headers },
+		{
+			...runtime.context,
+			model: { provider: "kilo", api: "openai-completions" },
+			sessionManager: { getSessionId: () => "session-123" },
+		},
+	);
+
+	expect(headers).toEqual({ "x-kilo-session": "session-123" });
+});
+
+test.each([
+	["another provider", { provider: "other", api: "openai-completions" }],
+	["a Responses model", { provider: "kilo", api: "openai-responses" }],
+])("does not add the Kilo session header for %s", async (_name, model) => {
+	const runtime = createRuntime();
+
+	await kiloExtension(extensionApi(vi.fn(), runtime.on));
+	const headers: Record<string, string | null> = { "X-Keep": "1" };
+	await handler(runtime.on, "before_provider_headers")(
+		{ type: "before_provider_headers", headers },
+		{ ...runtime.context, model, sessionManager: { getSessionId: () => "session-123" } },
+	);
+
+	expect(headers).toEqual({ "X-Keep": "1" });
+});
+
 test("loads the organization catalog with the stored gateway token", async () => {
 	setAuth(storedKiloAuth({ accountId: "organization-id" }));
 

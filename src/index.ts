@@ -52,6 +52,7 @@ import { createUsagePopup, createUsageRefresher } from "./usage.ts";
 // =============================================================================
 
 const KILO_TOS_URL = "https://kilo.ai/terms";
+const KILO_SESSION_HEADER = "x-kilo-session";
 
 // =============================================================================
 // Dynamic Model Loading
@@ -283,6 +284,14 @@ export default async function (pi: KiloExtensionApi) {
 		...makeProviderConfig(getEnvOrganizationId()),
 		models: freeModels,
 		oauth: makeOAuthConfig(),
+	});
+
+	// Chat-completions models stream through Pi's built-in adapter, not streamKiloResponses,
+	// so inject the gateway's per-session header for sticky routing and implicit prefix caching.
+	pi.on("before_provider_headers", (event, ctx) => {
+		if (ctx.model?.provider !== "kilo" || ctx.model.api !== "openai-completions") return;
+		const sessionId = ctx.sessionManager.getSessionId();
+		if (sessionId) event.headers[KILO_SESSION_HEADER] = sessionId;
 	});
 
 	pi.registerCommand("kilo-usage", {
