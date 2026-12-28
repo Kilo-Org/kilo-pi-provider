@@ -28,7 +28,7 @@ pi install git:github.com/Kilo-Org/kilo-pi-provider
 For a reproducible installation, pin a [release tag](./CHANGELOG.md):
 
 ```bash
-pi install git:github.com/Kilo-Org/kilo-pi-provider@v2026.08.0
+pi install git:github.com/Kilo-Org/kilo-pi-provider@v2026.12.1
 ```
 
 ## Usage
