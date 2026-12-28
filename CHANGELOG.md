@@ -6,6 +6,8 @@ Release versions use calendar versioning: `YYYY.MM.PATCH`. `PATCH` starts at `0`
 
 ## [Unreleased]
 
+## [2026.12.0] - 2026-12-28
+
 ### Breaking Changes
 
 - Sign in again with `/login kilo` after upgrading: a token stored by an earlier version is not reused.
