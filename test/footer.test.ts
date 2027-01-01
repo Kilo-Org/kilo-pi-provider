@@ -22,6 +22,7 @@ test.each([
 
 type FooterModel = NonNullable<FooterContext["model"]>;
 type FooterEntries = ReturnType<FooterContext["sessionManager"]["getEntries"]>;
+type FooterUsageTotals = ReturnType<NonNullable<FooterContext["sessionManager"]["getUsageTotals"]>>;
 type FooterContextUsage = ReturnType<FooterContext["getContextUsage"]>;
 type FixtureModel = {
 	id: string;
@@ -42,7 +43,8 @@ type FixtureEntry =
 type FixtureContextUsage = { contextWindow: number; percent: number | null };
 type FooterFixtureOptions = {
 	model?: FixtureModel | null;
-	entries?: FixtureEntry[];
+	entries?: FixtureEntry[] | Promise<FixtureEntry[]>;
+	usageTotals?: FooterUsageTotals;
 	contextUsage?: FixtureContextUsage | null;
 	sessionName?: string;
 	branch?: string;
@@ -57,7 +59,7 @@ function adaptFixtureModel(model: FixtureModel | null | undefined): FooterModel 
 	return (model ?? undefined) as FooterModel | undefined;
 }
 
-function adaptFixtureEntries(entries: FixtureEntry[]): FooterEntries {
+function adaptFixtureEntries(entries: FixtureEntry[] | Promise<FixtureEntry[]>): FooterEntries {
 	return entries as FooterEntries;
 }
 
@@ -75,6 +77,7 @@ function createLegacyThinkingLevelApi(
 function createFooter({
 	model = { id: "kilo-model", provider: "kilo", contextWindow: 100_000 },
 	entries = [],
+	usageTotals,
 	contextUsage = { contextWindow: 100_000, percent: 25 },
 	sessionName,
 	branch,
@@ -94,7 +97,11 @@ function createFooter({
 	const context = {
 		model: footerModel,
 		ui: { setFooter },
-		sessionManager: { getEntries: () => sessionEntries, getSessionName: () => sessionName },
+		sessionManager: {
+			getEntries: () => sessionEntries,
+			getSessionName: () => sessionName,
+			getUsageTotals: usageTotals && (() => usageTotals),
+		},
 		getContextUsage: () => footerContextUsage,
 		modelRegistry: { isUsingOAuth: () => usingOAuth },
 	} satisfies FooterContext;
@@ -145,6 +152,17 @@ test("renders assistant token totals, costs, statuses, and model information", (
 		"↑1.5k ↓12k R1.5M W10M $1.200 25.0%/100k (auto) 💰 $12.34 💸 $1.23 today week month year",
 	);
 	expect(footer.render(200)[1]).toContain("(kilo) kilo-model");
+});
+
+test("renders the host's usage totals when session entries load asynchronously", () => {
+	const { footer } = createFooter({
+		entries: Promise.resolve([]),
+		usageTotals: { input: 1500, output: 12_000, cacheRead: 1_500_000, cacheWrite: 10_000_000, cost: 1.2 },
+	});
+
+	const stats = footer.render(200)[1];
+
+	expect(stats).toContain("↑1.5k ↓12k R1.5M W10M $1.200 25.0%/100k (auto)");
 });
 
 test("subscribes to branch changes and disposes the subscription", () => {

@@ -6,6 +6,10 @@ Release versions use calendar versioning: `YYYY.MM.PATCH`. `PATCH` starts at `0`
 
 ## [Unreleased]
 
+### Fixed
+
+- Render the custom footer on senpi-based hosts, where session entries load asynchronously.
+
 ## [2026.12.0] - 2026-12-28
 
 ### Breaking Changes
