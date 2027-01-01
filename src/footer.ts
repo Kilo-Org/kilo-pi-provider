@@ -2,11 +2,16 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { formatTokens } from "./format.ts";
 
+type UsageTotals = { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number };
+
 /** The Pi extension surface consumed by the custom footer. */
 export type FooterContext = {
 	model: ExtensionContext["model"];
 	ui: Pick<ExtensionContext["ui"], "setFooter">;
-	sessionManager: Pick<ExtensionContext["sessionManager"], "getEntries" | "getSessionName">;
+	sessionManager: Pick<ExtensionContext["sessionManager"], "getEntries" | "getSessionName"> & {
+		/** Only on senpi-based hosts, where getEntries() is asynchronous and render() cannot sum the entries. */
+		getUsageTotals?: () => UsageTotals;
+	};
 	getContextUsage: ExtensionContext["getContextUsage"];
 	modelRegistry: Pick<ExtensionContext["modelRegistry"], "isUsingOAuth">;
 };
@@ -15,6 +20,20 @@ export type FooterExtensionAPI = Pick<ExtensionAPI, "getThinkingLevel">;
 export function usesCustomFooter(): boolean {
 	const value = process.env.KILO_PI_CUSTOM_FOOTER?.trim().toLowerCase();
 	return !["0", "false", "no"].includes(value ?? "");
+}
+
+function sumUsage(entries: ReturnType<FooterContext["sessionManager"]["getEntries"]>): UsageTotals {
+	const totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+	for (const entry of entries) {
+		if (entry.type === "message" && entry.message.role === "assistant") {
+			totals.input += entry.message.usage.input;
+			totals.output += entry.message.usage.output;
+			totals.cacheRead += entry.message.usage.cacheRead;
+			totals.cacheWrite += entry.message.usage.cacheWrite;
+			totals.cost += entry.message.usage.cost.total;
+		}
+	}
+	return totals;
 }
 
 export function installCustomFooter(pi: FooterExtensionAPI, ctx: FooterContext, creditsEnabled: boolean): void {
@@ -29,20 +48,7 @@ export function installCustomFooter(pi: FooterExtensionAPI, ctx: FooterContext, 
 			render(width: number): string[] {
 				const model = ctx.model;
 
-				let totalInput = 0;
-				let totalOutput = 0;
-				let totalCacheRead = 0;
-				let totalCacheWrite = 0;
-				let totalCost = 0;
-				for (const entry of ctx.sessionManager.getEntries()) {
-					if (entry.type === "message" && entry.message.role === "assistant") {
-						totalInput += entry.message.usage.input;
-						totalOutput += entry.message.usage.output;
-						totalCacheRead += entry.message.usage.cacheRead;
-						totalCacheWrite += entry.message.usage.cacheWrite;
-						totalCost += entry.message.usage.cost.total;
-					}
-				}
+				const usage = ctx.sessionManager.getUsageTotals?.() ?? sumUsage(ctx.sessionManager.getEntries());
 
 				const contextUsage = ctx.getContextUsage();
 				const contextWindow = contextUsage?.contextWindow ?? model?.contextWindow ?? 0;
@@ -67,14 +73,14 @@ export function installCustomFooter(pi: FooterExtensionAPI, ctx: FooterContext, 
 				}
 
 				const statsParts: string[] = [];
-				if (totalInput) statsParts.push(`↑${formatTokens(totalInput)}`);
-				if (totalOutput) statsParts.push(`↓${formatTokens(totalOutput)}`);
-				if (totalCacheRead) statsParts.push(`R${formatTokens(totalCacheRead)}`);
-				if (totalCacheWrite) statsParts.push(`W${formatTokens(totalCacheWrite)}`);
+				if (usage.input) statsParts.push(`↑${formatTokens(usage.input)}`);
+				if (usage.output) statsParts.push(`↓${formatTokens(usage.output)}`);
+				if (usage.cacheRead) statsParts.push(`R${formatTokens(usage.cacheRead)}`);
+				if (usage.cacheWrite) statsParts.push(`W${formatTokens(usage.cacheWrite)}`);
 
 				const usingSubscription = model ? ctx.modelRegistry.isUsingOAuth(model) : false;
-				if (totalCost || usingSubscription) {
-					statsParts.push(`$${totalCost.toFixed(3)}${usingSubscription ? " (sub)" : ""}`);
+				if (usage.cost || usingSubscription) {
+					statsParts.push(`$${usage.cost.toFixed(3)}${usingSubscription ? " (sub)" : ""}`);
 				}
 
 				const autoIndicator = " (auto)";
